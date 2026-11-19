@@ -1,0 +1,65 @@
+# ==============================================================================
+# HorizonChat Backend — systemd Service Unit Template
+# Install to: /etc/systemd/system/horizonchat.service
+#
+# Pre-installation host setup:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin horizonchat
+#   sudo install -d -m 0700 -o horizonchat -g horizonchat /var/lib/horizonchat
+#   sudo install -d -m 0750 -o root -g horizonchat /etc/horizonchat
+#   sudo install -m 0640 -o root -g horizonchat /opt/horizonchat/.env.example /etc/horizonchat/horizonchat.env
+# ==============================================================================
+
+[Unit]
+Description=HorizonChat Anonymous 1-to-1 E2EE Messaging Backend
+Documentation=https://example.test/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=horizonchat
+Group=horizonchat
+WorkingDirectory=/opt/horizonchat
+
+# Safe production defaults (overridden by /etc/horizonchat/horizonchat.env if present)
+Environment="HORIZON_ENV=production"
+Environment="HORIZON_ALLOWED_ORIGINS=https://chat.example.test"
+Environment="HORIZON_DB_PATH=/var/lib/horizonchat/horizonchat.db"
+Environment="HORIZON_SESSION_TTL_SECONDS=2592000"
+Environment="HORIZON_E2EE_V2_ENABLED=true"
+Environment="HORIZON_ALLOW_LEGACY_V1_SEND=false"
+EnvironmentFile=-/etc/horizonchat/horizonchat.env
+
+# Ensure SQLite DB and WAL/SHM files created by the process default to 0600 permissions
+UMask=0077
+
+# CRITICAL: Keep --workers 1 because WebSocket ConnectionManager, rate-limiter buckets,
+# and SQLite WAL write locks are process-local.
+ExecStart=/opt/horizonchat/backend/.venv/bin/uvicorn backend.main:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1 \
+    --no-access-log \
+    --ws-max-size 65536
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65535
+
+# Systemd sandboxing & privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/horizonchat
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

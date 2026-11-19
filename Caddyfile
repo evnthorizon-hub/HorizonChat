@@ -1,0 +1,57 @@
+# ==============================================================================
+# HorizonChat Production Caddyfile
+# Provides automatic HTTPS, 10MB body limit, security headers (with microphone
+# enabled for E2EE voice notes), API/WebSocket reverse proxy, and SPA routing.
+# Replace {$HORIZON_DOMAIN:chat.example.test} or set HORIZON_DOMAIN in Caddy env.
+# ==============================================================================
+
+{$HORIZON_DOMAIN:chat.example.test} {
+	# Enforce 10 MB maximum request body size at the edge (accommodates 8 MB backend cap
+	# for encrypted voice notes and images).
+	request_body {
+		max_size 10MB
+	}
+
+	# Security headers applied across static SPA shell responses.
+	# Uses `defer` so upstream FastAPI headers on /api/* (like Cache-Control: no-store)
+	# are preserved without duplication.
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), geolocation=(), microphone=(self), payment=(), usb=(), focus-without-user-activation=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://media.tenor.com https://media1.tenor.com https://c.tenor.com; media-src 'self' data: blob:; connect-src 'self' ws: wss: https://tenor.googleapis.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		-Server
+	}
+
+	# Proxy REST API requests to single-worker Uvicorn backend
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Proxy WebSocket connections (Sec-WebSocket-Protocol: horizonchat, bearer.<token>)
+	handle /ws/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Serve prebuilt Vite SPA assets and fallback to index.html for client-side routing
+	handle {
+		root * /opt/horizonchat/frontend/dist
+		encode zstd gzip
+
+		# Ensure service worker and HTML shell are revalidated on deployment updates
+		@no_cache_shell path / /index.html /sw.js /manifest.webmanifest
+		header @no_cache_shell Cache-Control "no-cache"
+
+		# Long-lived immutable caching for hashed Vite bundle assets
+		@hashed_assets path /assets/*
+		header @hashed_assets Cache-Control "public, max-age=31536000, immutable"
+
+		try_files {path} /index.html
+		file_server
+	}
+}
