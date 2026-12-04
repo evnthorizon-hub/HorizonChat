@@ -841,22 +841,12 @@ def test_phase5_security_headers_cors_and_body_limits(client: TestClient, monkey
 
 
 def _ed25519_sign_test_helper(seed32: bytes, msg: bytes) -> tuple[bytes, bytes]:
-    """Pure-Python RFC 8032 Ed25519 keygen + sign helper for backend tests."""
-    import hashlib
-    from backend.main import _ED_B, _ED_L, _ed_encode_point, _ed_point_add, _ed_scalar_mult
+    """RFC 8032 Ed25519 keygen + sign helper using cryptography.hazmat.primitives.asymmetric.ed25519."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    h = hashlib.sha512(seed32).digest()
-    a = int.from_bytes(h[:32], "little")
-    a &= (1 << 254) - 8
-    a |= 1 << 254
-    prefix = h[32:]
-    A_pt = _ed_scalar_mult(a, _ED_B)
-    pub32 = _ed_encode_point(A_pt)
-    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
-    R_bytes = _ed_encode_point(_ed_scalar_mult(r, _ED_B))
-    k = int.from_bytes(hashlib.sha512(R_bytes + pub32 + msg).digest(), "little") % _ED_L
-    S = (r + k * a) % _ED_L
-    sig64 = R_bytes + S.to_bytes(32, "little")
+    priv = Ed25519PrivateKey.from_private_bytes(seed32)
+    pub32 = priv.public_key().public_bytes_raw()
+    sig64 = priv.sign(msg)
     return pub32, sig64
 
 
@@ -1236,6 +1226,2071 @@ def test_phase5_2_rfc8032_ed25519_verification_edge_cases():
     identity_pt[0] = 1
     assert ed25519_verify(bytes(identity_pt), sig_tv1, b"") is False
     assert ed25519_verify(pub_tv1, bytes(identity_pt) + sig_tv1[32:], b"") is False
+
+
+def test_phase1_sliding_session_ttl_renewal_and_migration(db_and_client):
+    from datetime import datetime, timedelta, timezone
+
+    db_path, _ = db_and_client
+    # 30-day TTL database
+    ttl_seconds = 30 * 24 * 3600
+    db = Database(db_path=db_path, session_ttl_seconds=ttl_seconds)
+
+    # 1. Verify schema migration added last_active_at column
+    with db.connect() as conn:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(users);").fetchall()]
+    assert "last_active_at" in cols
+
+    # 2. User created 45 days ago (> 30 days TTL) with recent activity (2 hours ago)
+    # must NOT expire and must have last_active_at renewed (throttled at >= 1 hour)
+    created = db.create_anonymous_user(display_name="LongTermUser")
+    now = datetime.now(timezone.utc)
+    created_45d_ago = (now - timedelta(days=45)).isoformat()
+    active_2h_ago = (now - timedelta(hours=2)).isoformat()
+
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE users SET created_at = ?, last_active_at = ? WHERE id = ?",
+            (created_45d_ago, active_2h_ago, created["id"]),
+        )
+
+    restored = db.get_user_by_token(created["session_token"])
+    assert restored is not None
+    assert restored["id"] == created["id"]
+    # Because 2h >= 1h throttle interval, last_active_at was renewed to ~now
+    renewed_dt = datetime.fromisoformat(restored["last_active_at"])
+    assert (now - renewed_dt).total_seconds() < 10
+
+    # 3. Subsequent request within the 1-hour throttle window does NOT write to SQLite again
+    second_restore = db.get_user_by_token(created["session_token"])
+    assert second_restore is not None
+    assert second_restore["last_active_at"] == restored["last_active_at"]
+
+    # 4. User inactive for 31 days (> 30 days TTL) is properly expired
+    inactive_31d_ago = (now - timedelta(days=31)).isoformat()
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE users SET last_active_at = ? WHERE id = ?",
+            (inactive_31d_ago, created["id"]),
+        )
+    assert db.get_user_by_token(created["session_token"]) is None
+
+
+def _sign_device_cert_link(
+    user_id: str,
+    issuer_device_id: int,
+    issuer_ik_b64: str,
+    issuer_sig_priv: bytes,
+    subject_device_id: int,
+    subject_ik_b64: str,
+    issued_at: str,
+) -> dict[str, object]:
+    import base64
+    import struct
+
+    iss_raw = base64.b64decode(issuer_ik_b64)
+    sub_raw = base64.b64decode(subject_ik_b64)
+    transcript = (
+        b"HorizonChat-DeviceCert-v2|"
+        + user_id.encode("ascii")
+        + b"|"
+        + struct.pack(">I", int(issuer_device_id))
+        + iss_raw
+        + struct.pack(">I", int(subject_device_id))
+        + sub_raw
+        + issued_at.encode("utf-8")
+    )
+    _, sig64 = _ed25519_sign_test_helper(issuer_sig_priv, transcript)
+    sig_b64 = base64.b64encode(sig64).decode("ascii")
+    return {
+        "issuer_device_id": int(issuer_device_id),
+        "issuer_identity_key": issuer_ik_b64,
+        "subject_device_id": int(subject_device_id),
+        "subject_identity_key": subject_ik_b64,
+        "issued_at": issued_at,
+        "signature": sig_b64,
+    }
+
+
+def _sign_device_revocation(
+    user_id: str,
+    revoker_device_id: int,
+    revoker_sig_priv: bytes,
+    target_device_id: int,
+    target_ik_b64: str,
+    revoked_at: str,
+) -> str:
+    import base64
+    import struct
+
+    tgt_raw = base64.b64decode(target_ik_b64)
+    transcript = (
+        b"HorizonChat-DeviceRevoke-v2|"
+        + user_id.encode("ascii")
+        + b"|"
+        + struct.pack(">I", int(revoker_device_id))
+        + struct.pack(">I", int(target_device_id))
+        + tgt_raw
+        + revoked_at.encode("utf-8")
+    )
+    _, sig64 = _ed25519_sign_test_helper(revoker_sig_priv, transcript)
+    return base64.b64encode(sig64).decode("ascii")
+
+
+def test_phase2_multi_device_linking_delegated_certificates_opk_lifecycle_and_revocation(
+    client: TestClient,
+):
+    import base64
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    alice, alice_d1_token = create_session(client, "Alice", "nebula")
+    bob, bob_d1_token = create_session(client, "Bob", "pulsar")
+
+    # 1. Upload initial E2EE v2 PreKey bundles for Alice D1 and Bob D1
+    alice_d1_bundle = _build_valid_v2_prekey_bundle(
+        alice["id"], seed_byte=0x21, spk_id=1, opk_ids=[101, 102, 103]
+    )
+    alice_d1_sig_priv = bytes([0x21 + 10]) * 32
+    bob_d1_bundle = _build_valid_v2_prekey_bundle(
+        bob["id"], seed_byte=0x31, spk_id=1, opk_ids=[201, 202, 203]
+    )
+    assert (
+        client.put(
+            "/api/session/prekey-bundle",
+            json=alice_d1_bundle,
+            headers={"Authorization": f"Bearer {alice_d1_token}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/session/prekey-bundle",
+            json=bob_d1_bundle,
+            headers={"Authorization": f"Bearer {bob_d1_token}"},
+        ).status_code
+        == 200
+    )
+
+    # 2. Link Alice Device #2 (approved by Device #1)
+    alice_d2_bundle = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x22, spk_id=1, opk_ids=[301, 302, 303]
+    )
+    alice_d2_sig_priv = bytes([0x22 + 10]) * 32
+    eph_pub_d2 = base64.b64encode(bytes([0x99]) * 32).decode("ascii")
+
+    init_d2_res = client.post(
+        "/api/devices/link/init",
+        json={
+            "device_name": "Alice Phone",
+            "link_ephemeral_pub": eph_pub_d2,
+            "device_identity_key": alice_d2_bundle["identity_key"],
+            "registration_id": 222,
+            "signed_prekey_id": 1,
+            "signed_prekey": alice_d2_bundle["signed_prekey"],
+            "signed_prekey_signature": alice_d2_bundle["signed_prekey_signature"],
+            "one_time_prekeys": alice_d2_bundle["one_time_prekeys"],
+        },
+    )
+    assert init_d2_res.status_code == 201
+    init_d2 = init_d2_res.json()
+    link_id_d2 = init_d2["link_id"]
+    link_tok_d2 = init_d2["link_token"]
+
+    # Before approval, /complete returns HTTP 202
+    pending_res = client.post(
+        f"/api/devices/link/{link_id_d2}/complete",
+        json={"link_token": link_tok_d2},
+    )
+    assert pending_res.status_code == 202
+
+    # Approving device fetches link request details -> candidate_device_id == 2
+    details_d2 = client.get(
+        f"/api/devices/link/{link_id_d2}",
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    )
+    assert details_d2.status_code == 200
+    assert details_d2.json()["candidate_device_id"] == 2
+
+    # Forged certificate (signed by wrong key) must be rejected with HTTP 422
+    t_now = datetime.now(timezone.utc)
+    t1_iso = (t_now - timedelta(minutes=5)).isoformat()
+    forged_link = _sign_device_cert_link(
+        user_id=alice["id"],
+        issuer_device_id=1,
+        issuer_ik_b64=alice_d1_bundle["identity_key"],
+        issuer_sig_priv=bytes([0x77]) * 32,  # wrong private key!
+        subject_device_id=2,
+        subject_ik_b64=alice_d2_bundle["identity_key"],
+        issued_at=t1_iso,
+    )
+    forged_res = client.post(
+        f"/api/devices/link/{link_id_d2}/approve",
+        json={
+            "assigned_device_id": 2,
+            "device_certificate": [forged_link],
+        },
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    )
+    assert forged_res.status_code == 422
+
+    # Valid certificate link D1 -> D2 succeeds
+    link_1_to_2 = _sign_device_cert_link(
+        user_id=alice["id"],
+        issuer_device_id=1,
+        issuer_ik_b64=alice_d1_bundle["identity_key"],
+        issuer_sig_priv=alice_d1_sig_priv,
+        subject_device_id=2,
+        subject_ik_b64=alice_d2_bundle["identity_key"],
+        issued_at=t1_iso,
+    )
+    approver_eph_pub = base64.b64encode(bytes([0x88]) * 32).decode("ascii")
+    approve_d2 = client.post(
+        f"/api/devices/link/{link_id_d2}/approve",
+        json={
+            "assigned_device_id": 2,
+            "device_certificate": [link_1_to_2],
+            "approver_ephemeral_pub": approver_eph_pub,
+            "encrypted_sync_payload": "encrypted-history-sync-ciphertext-b64",
+        },
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    )
+    assert approve_d2.status_code == 200
+
+    complete_d2 = client.post(
+        f"/api/devices/link/{link_id_d2}/complete",
+        json={"link_token": link_tok_d2},
+    )
+    assert complete_d2.status_code == 200
+    d2_data = complete_d2.json()
+    alice_d2_token = d2_data["session_token"]
+    assert d2_data["device_id"] == 2
+    assert d2_data["encrypted_sync_payload"] == "encrypted-history-sync-ciphertext-b64"
+    assert d2_data["user"]["id"] == alice["id"]
+    assert len(d2_data["user"]["devices"]) == 2
+
+    # 3. Delegated linking: Device #2 links Device #3 (D1 -> D2 -> D3 chain) WITHOUT possessing D1's private key!
+    alice_d3_bundle = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x23, spk_id=1, opk_ids=[401, 402]
+    )
+    init_d3 = client.post(
+        "/api/devices/link/init",
+        json={
+            "device_name": "Alice Tablet",
+            "link_ephemeral_pub": eph_pub_d2,
+            "device_identity_key": alice_d3_bundle["identity_key"],
+            "registration_id": 333,
+            "signed_prekey_id": 1,
+            "signed_prekey": alice_d3_bundle["signed_prekey"],
+            "signed_prekey_signature": alice_d3_bundle["signed_prekey_signature"],
+            "one_time_prekeys": alice_d3_bundle["one_time_prekeys"],
+        },
+    ).json()
+    t2_iso = (t_now - timedelta(minutes=3)).isoformat()
+    link_2_to_3 = _sign_device_cert_link(
+        user_id=alice["id"],
+        issuer_device_id=2,
+        issuer_ik_b64=alice_d2_bundle["identity_key"],
+        issuer_sig_priv=alice_d2_sig_priv,
+        subject_device_id=3,
+        subject_ik_b64=alice_d3_bundle["identity_key"],
+        issued_at=t2_iso,
+    )
+    approve_d3 = client.post(
+        f"/api/devices/link/{init_d3['link_id']}/approve",
+        json={
+            "assigned_device_id": 3,
+            "device_certificate": [link_1_to_2, link_2_to_3],
+        },
+        headers={"Authorization": f"Bearer {alice_d2_token}"},
+    )
+    assert approve_d3.status_code == 200
+    complete_d3 = client.post(
+        f"/api/devices/link/{init_d3['link_id']}/complete",
+        json={"link_token": init_d3["link_token"]},
+    )
+    assert complete_d3.status_code == 200
+    alice_d3_token = complete_d3.json()["session_token"]
+
+    # 4. Link Device #4, then verify 5th device is blocked by MAX_DEVICES_PER_USER = 4
+    alice_d4_bundle = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x24, spk_id=1, opk_ids=[501]
+    )
+    init_d4 = client.post(
+        "/api/devices/link/init",
+        json={
+            "device_name": "Alice Laptop",
+            "link_ephemeral_pub": eph_pub_d2,
+            "device_identity_key": alice_d4_bundle["identity_key"],
+            "registration_id": 444,
+            "signed_prekey_id": 1,
+            "signed_prekey": alice_d4_bundle["signed_prekey"],
+            "signed_prekey_signature": alice_d4_bundle["signed_prekey_signature"],
+            "one_time_prekeys": alice_d4_bundle["one_time_prekeys"],
+        },
+    ).json()
+    t3_iso = (t_now - timedelta(minutes=2)).isoformat()
+    link_2_to_4 = _sign_device_cert_link(
+        user_id=alice["id"],
+        issuer_device_id=2,
+        issuer_ik_b64=alice_d2_bundle["identity_key"],
+        issuer_sig_priv=alice_d2_sig_priv,
+        subject_device_id=4,
+        subject_ik_b64=alice_d4_bundle["identity_key"],
+        issued_at=t3_iso,
+    )
+    assert (
+        client.post(
+            f"/api/devices/link/{init_d4['link_id']}/approve",
+            json={
+                "assigned_device_id": 4,
+                "device_certificate": [link_1_to_2, link_2_to_4],
+            },
+            headers={"Authorization": f"Bearer {alice_d2_token}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/devices/link/{init_d4['link_id']}/complete",
+            json={"link_token": init_d4["link_token"]},
+        ).status_code
+        == 200
+    )
+
+    # Attempt 5th device -> must return 409 Conflict (max_devices_reached)
+    alice_d5_bundle = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x25, spk_id=1, opk_ids=[601]
+    )
+    init_d5 = client.post(
+        "/api/devices/link/init",
+        json={
+            "device_name": "Alice Extra",
+            "link_ephemeral_pub": eph_pub_d2,
+            "device_identity_key": alice_d5_bundle["identity_key"],
+            "registration_id": 555,
+            "signed_prekey_id": 1,
+            "signed_prekey": alice_d5_bundle["signed_prekey"],
+            "signed_prekey_signature": alice_d5_bundle["signed_prekey_signature"],
+            "one_time_prekeys": alice_d5_bundle["one_time_prekeys"],
+        },
+    ).json()
+    over_limit_res = client.get(
+        f"/api/devices/link/{init_d5['link_id']}",
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    )
+    assert over_limit_res.status_code == 409
+    assert "Maximum of 4 active devices" in over_limit_res.json()["detail"]
+
+    # 5. Create room between Alice and Bob, claim PreKey bundles from Bob D1 and Alice D1
+    room = client.post(
+        "/api/rooms",
+        json={"name": "Multi-Device Room"},
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    ).json()["room"]
+    room_id = room["id"]
+    client.post(
+        "/api/rooms/join",
+        json={"invite_code": room["invite_code"]},
+        headers={"Authorization": f"Bearer {bob_d1_token}"},
+    )
+
+    # Bob claims Alice's bundles -> receives all 4 of Alice's active device bundles
+    bob_claim = client.post(
+        f"/api/rooms/{room_id}/prekey-bundle",
+        json={"reason": "initial"},
+        headers={"Authorization": f"Bearer {bob_d1_token}"},
+    )
+    assert bob_claim.status_code == 200
+    bob_claim_data = bob_claim.json()
+    assert len(bob_claim_data["peer_device_bundles"]) == 4
+    alice_d2_claimed_opk = bob_claim_data["peer_device_bundles"][1]["one_time_prekey"][
+        "key_id"
+    ]
+    assert alice_d2_claimed_opk == 301
+
+    # Alice D1 claims bundles -> receives Bob D1 in peer_device_bundles AND Alice D2, D3, D4 in self_companion_bundles!
+    alice_claim = client.post(
+        f"/api/rooms/{room_id}/prekey-bundle",
+        json={"reason": "initial"},
+        headers={"Authorization": f"Bearer {alice_d1_token}"},
+    ).json()
+    assert len(alice_claim["peer_device_bundles"]) == 1
+    assert len(alice_claim["self_companion_bundles"]) == 3
+
+    # 6. Send multi-device `e2ee:v2:m:` message from Bob D1 targeting Alice D1 and Alice D2 -> consumes claimed OPKs
+    hdr_for_d1 = base64.b64encode(
+        json.dumps(
+            {
+                "v": 2,
+                "t": 3,
+                "sid": "0123456789abcdef0123456789abcdef",
+                "uid": "multi-msg-uid-1",
+                "dh": bob_d1_bundle["signed_prekey"],
+                "pn": 0,
+                "n": 0,
+                "ik": bob_d1_bundle["identity_key"],
+                "ek": bob_d1_bundle["signed_prekey"],
+                "spk": 1,
+                "opk": 101,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    hdr_for_d2 = base64.b64encode(
+        json.dumps(
+            {
+                "v": 2,
+                "t": 3,
+                "sid": "fedcba9876543210fedcba9876543210",
+                "uid": "multi-msg-uid-1",
+                "dh": bob_d1_bundle["signed_prekey"],
+                "pn": 0,
+                "n": 0,
+                "ik": bob_d1_bundle["identity_key"],
+                "ek": bob_d1_bundle["signed_prekey"],
+                "spk": 1,
+                "opk": 301,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    dummy_ct = base64.b64encode(b"x" * 48).decode("ascii")
+    multi_header_b64 = base64.b64encode(
+        json.dumps(
+            {
+                "v": 2,
+                "uid": "multi-msg-uid-1",
+                "sd": 1,
+                "targets": {
+                    f"{alice['id']}:1": {"h": hdr_for_d1, "c": dummy_ct},
+                    f"{alice['id']}:2": {"h": hdr_for_d2, "c": dummy_ct},
+                },
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+
+    with client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{bob_d1_token}"],
+    ) as ws_bob, client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{alice_d2_token}"],
+    ) as ws_alice_d2:
+        ws_bob.receive_json()  # initial presence
+        ws_bob.receive_json()  # alice_d2 join presence
+        ws_alice_d2.receive_json()  # initial presence
+
+        ws_bob.send_json(
+            {
+                "type": "message",
+                "content": f"e2ee:v2:m:{multi_header_b64}",
+                "client_msg_id": "multi-msg-uid-1",
+            }
+        )
+        evt_bob = ws_bob.receive_json()
+        evt_alice_d2 = ws_alice_d2.receive_json()
+        assert evt_bob["type"] == "message"
+        assert evt_alice_d2["type"] == "message"
+        assert evt_alice_d2["message"]["sender_device_id"] == 1
+
+    # Verify Alice D2's OPK #301 was permanently deleted upon multi-target message receipt
+    d2_status = client.get(
+        "/api/session/prekey-status",
+        headers={"Authorization": f"Bearer {alice_d2_token}"},
+    ).json()
+    assert d2_status["remaining_opks"] == 1
+
+    # 7. Peer-equal revocation: Device #2 revokes Device #1 (primary device!) with a cryptographic revocation signature
+    revoked_at_iso = datetime.now(timezone.utc).isoformat()
+    rev_sig = _sign_device_revocation(
+        user_id=alice["id"],
+        revoker_device_id=2,
+        revoker_sig_priv=alice_d2_sig_priv,
+        target_device_id=1,
+        target_ik_b64=alice_d1_bundle["identity_key"],
+        revoked_at=revoked_at_iso,
+    )
+    revoke_res = client.post(
+        "/api/session/devices/1/revoke",
+        json={
+            "revocation_signature": rev_sig,
+            "revoked_at": revoked_at_iso,
+        },
+        headers={"Authorization": f"Bearer {alice_d2_token}"},
+    )
+    assert revoke_res.status_code == 200
+    assert revoke_res.json()["revoked_device_id"] == 1
+    assert len(revoke_res.json()["devices"]) == 3
+    assert len(revoke_res.json()["revoked_devices"]) == 1
+
+    # Revoked Device #1 token is immediately rejected with HTTP 401
+    assert (
+        client.get(
+            "/api/session",
+            headers={"Authorization": f"Bearer {alice_d1_token}"},
+        ).status_code
+        == 401
+    )
+
+    # Device #3 (whose delegation chain D1 -> D2 -> D3 was signed by D1 BEFORE D1's revoked_at) remains active and can upload prekeys!
+    d3_refresh_bundle = _build_valid_v2_prekey_bundle(
+        alice["id"], seed_byte=0x23, spk_id=2, opk_ids=[403]
+    )
+    d3_upload = client.put(
+        "/api/session/prekey-bundle",
+        json={
+            **d3_refresh_bundle,
+            "identity_key": alice_d1_bundle["identity_key"],
+            "device_identity_key": alice_d3_bundle["identity_key"],
+            "device_certificate": [link_1_to_2, link_2_to_3],
+        },
+        headers={"Authorization": f"Bearer {alice_d3_token}"},
+    )
+    assert d3_upload.status_code == 200
+
+
+def test_phase3_private_deployment_origins_trusted_hosts_health_and_persistence(
+    monkeypatch,
+):
+    import shutil
+
+    temp_root = tempfile.mkdtemp(prefix="horizon_phase3_")
+    nested_db_path = os.path.join(temp_root, "persistent_data", "horizonchat.db")
+    try:
+        monkeypatch.setenv("HORIZON_ENV", "production")
+        monkeypatch.delenv("HORIZON_ALLOW_LEGACY_V1_SEND", raising=False)
+
+        # 0. Production mode refuses to start when HORIZON_ALLOWED_ORIGINS is missing, wildcard, or placeholder
+        monkeypatch.delenv("HORIZON_ALLOWED_ORIGINS", raising=False)
+        with pytest.raises(RuntimeError, match="HORIZON_ALLOWED_ORIGINS"):
+            create_app(db_path=nested_db_path)
+
+        monkeypatch.setenv("HORIZON_ALLOWED_ORIGINS", "*,https://chat.friends.example")
+        with pytest.raises(RuntimeError, match="Wildcard"):
+            create_app(db_path=nested_db_path)
+
+        monkeypatch.setenv("HORIZON_ALLOWED_ORIGINS", "https://chat.example.test")
+        with pytest.raises(RuntimeError, match="placeholder"):
+            create_app(db_path=nested_db_path)
+
+        monkeypatch.setenv("HORIZON_ALLOWED_ORIGINS", "https://chat.friends.example")
+        monkeypatch.setenv("HORIZON_TRUSTED_HOSTS", "chat.friends.example,127.0.0.1,localhost")
+
+        # First server lifecycle: creates nested DB directory, runs WAL + normal sync, and persists state
+        app1 = create_app(db_path=nested_db_path)
+        with TestClient(app1) as client1:
+            # 1. Production mode disables /docs and /openapi.json
+            assert client1.get("/docs").status_code == 404
+            assert client1.get("/openapi.json").status_code == 404
+
+            # 2. Health check verifies live SQLite connectivity, allow_legacy_v1_send=False default in prod, and CSP directives
+            health = client1.get("/api/health")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+            assert health.json()["database"] == "ok"
+            assert health.json()["allow_legacy_v1_send"] is False
+            csp = health.headers.get("Content-Security-Policy", "")
+            assert "worker-src 'self'" in csp
+            assert "manifest-src 'self'" in csp
+            assert "Origin" in health.headers.get("Vary", "")
+
+            # 3. Trusted Host enforcement rejects spoofed Host header with 400
+            bad_host = client1.get(
+                "/api/health",
+                headers={"Host": "evil-host.attacker.example"},
+            )
+            assert bad_host.status_code == 400
+            assert bad_host.headers.get("X-Frame-Options") == "DENY"
+
+            # 4. State-changing API request with untrusted Origin is rejected with 403
+            bad_origin_post = client1.post(
+                "/api/session",
+                json={"display_name": "Alice"},
+                headers={"Origin": "https://evil.attacker.example"},
+            )
+            assert bad_origin_post.status_code == 403
+
+            # 5. State-changing API request with trusted Origin succeeds
+            ok_post = client1.post(
+                "/api/session",
+                json={"display_name": "Alice", "avatar": "nebula"},
+                headers={"Origin": "https://chat.friends.example"},
+            )
+            assert ok_post.status_code == 200
+            alice_id = ok_post.json()["user"]["id"]
+            alice_tok = ok_post.json()["session_token"]
+
+            room = client1.post(
+                "/api/rooms",
+                json={"name": "Persistent Friends Room"},
+                headers={
+                    "Authorization": f"Bearer {alice_tok}",
+                    "Origin": "https://chat.friends.example",
+                },
+            ).json()["room"]
+            room_id = room["id"]
+
+            # 6. Production WebSocket rejects missing Origin header with 1008
+            with pytest.raises(WebSocketDisconnect) as ws_no_origin:
+                with client1.websocket_connect(
+                    f"/ws/{room_id}",
+                    subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+                ):
+                    pass
+            assert ws_no_origin.value.code == 1008
+
+            # 7. Production WebSocket blocks legacy e2ee:v1 sending by default and accepts e2ee:v2 envelopes
+            with client1.websocket_connect(
+                f"/ws/{room_id}",
+                headers={"Origin": "https://chat.friends.example"},
+                subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+            ) as ws_ok:
+                ws_ok.receive_json()  # presence
+                ws_ok.send_json(
+                    {
+                        "type": "message",
+                        "content": "e2ee:v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBBBB",
+                        "client_msg_id": "legacy-v1-blocked",
+                    }
+                )
+                v1_err = ws_ok.receive_json()
+                assert v1_err["type"] == "error"
+                assert "v1 sending is disabled" in v1_err["message"]
+
+                v2_env = _build_valid_v2_envelope(
+                    msg_t=3, uid="persist-msg-1", opk=None
+                )
+                ws_ok.send_json(
+                    {
+                        "type": "message",
+                        "content": v2_env,
+                        "client_msg_id": "persist-msg-1",
+                    }
+                )
+                msg_evt = ws_ok.receive_json()
+                assert msg_evt["type"] == "message"
+
+        # Exiting TestClient context triggers lifespan shutdown (close_all + db.checkpoint())
+        assert os.path.exists(nested_db_path)
+
+        # Second server lifecycle (simulated restart / redeploy against same persistent DB path)
+        app2 = create_app(db_path=nested_db_path)
+        with TestClient(app2) as client2:
+            restored_session = client2.get(
+                "/api/session",
+                headers={"Authorization": f"Bearer {alice_tok}"},
+            )
+            assert restored_session.status_code == 200
+            assert restored_session.json()["user"]["id"] == alice_id
+
+            persisted_msgs = client2.get(
+                f"/api/rooms/{room_id}/messages",
+                headers={"Authorization": f"Bearer {alice_tok}"},
+            )
+            assert persisted_msgs.status_code == 200
+            msgs = persisted_msgs.json()["messages"]
+            assert len(msgs) == 1
+            assert msgs[0]["client_msg_id"] == "persist-msg-1"
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def test_private_distribution_server_access_key_gate_and_capacitor_origins(
+    client: TestClient, monkeypatch
+):
+    import base64
+
+    # 1. Verify Capacitor Android origins (https://localhost, capacitor://localhost) are accepted
+    monkeypatch.setenv(
+        "HORIZON_ALLOWED_ORIGINS",
+        "https://chat.friends.example,https://localhost,capacitor://localhost",
+    )
+    allowed = get_allowed_origins()
+    assert "https://localhost" in allowed
+    assert "capacitor://localhost" in allowed
+
+    # 2. Create an existing valid session BEFORE enabling HORIZON_SERVER_ACCESS_KEY
+    alice, alice_tok = create_session(client, "Alice-Existing", "nebula")
+
+    # 3. Enable HORIZON_SERVER_ACCESS_KEY for private friends-only mode
+    monkeypatch.setenv("HORIZON_SERVER_ACCESS_KEY", "cosmic-friends-invite-2026")
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["access_key_required"] is True
+
+    # 4. Existing valid session continues working on POST /api/session, GET /api/session, and POST /api/rooms WITHOUT X-Horizon-Access-Key
+    restore_res = client.post(
+        "/api/session",
+        headers={
+            "Authorization": f"Bearer {alice_tok}",
+            "Origin": "https://localhost",
+        },
+    )
+    assert restore_res.status_code == 200
+    assert restore_res.json()["user"]["id"] == alice["id"]
+
+    room_res = client.post(
+        "/api/rooms",
+        json={"name": "APK Friends Room"},
+        headers={
+            "Authorization": f"Bearer {alice_tok}",
+            "Origin": "https://localhost",
+        },
+    )
+    assert room_res.status_code == 201
+
+    # 5. New anonymous session without X-Horizon-Access-Key (or with wrong key) is rejected with 403
+    unauth_new = client.post(
+        "/api/session",
+        json={"display_name": "Uninvited"},
+        headers={"Origin": "https://localhost"},
+    )
+    assert unauth_new.status_code == 403
+    assert unauth_new.headers.get("X-Horizon-Access-Key-Required") == "true"
+
+    wrong_key_new = client.post(
+        "/api/session",
+        json={"display_name": "WrongKey"},
+        headers={
+            "Origin": "https://localhost",
+            "X-Horizon-Access-Key": "wrong-passphrase",
+        },
+    )
+    assert wrong_key_new.status_code == 403
+
+    # 6. New anonymous session WITH valid X-Horizon-Access-Key succeeds
+    invited_new = client.post(
+        "/api/session",
+        json={"display_name": "Bob-APK", "avatar": "pulsar"},
+        headers={
+            "Origin": "https://localhost",
+            "X-Horizon-Access-Key": "cosmic-friends-invite-2026",
+        },
+    )
+    assert invited_new.status_code == 200
+    assert invited_new.json()["user"]["display_name"] == "Bob-APK"
+
+    # 7. Device-link initialization (POST /api/devices/link/init) requires X-Horizon-Access-Key
+    link_bundle = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x55, spk_id=1, opk_ids=[1, 2]
+    )
+    eph_pub_b64 = base64.b64encode(b"\x77" * 32).decode("ascii")
+    link_init_payload = {
+        "device_name": "Bob Android APK",
+        "link_ephemeral_pub": eph_pub_b64,
+        "device_identity_key": link_bundle["identity_key"],
+        "registration_id": link_bundle["registration_id"],
+        "signed_prekey_id": link_bundle["signed_prekey_id"],
+        "signed_prekey": link_bundle["signed_prekey"],
+        "signed_prekey_signature": link_bundle["signed_prekey_signature"],
+        "one_time_prekeys": link_bundle["one_time_prekeys"],
+    }
+
+    link_no_key = client.post(
+        "/api/devices/link/init",
+        json=link_init_payload,
+        headers={"Origin": "https://localhost"},
+    )
+    assert link_no_key.status_code == 403
+    assert link_no_key.headers.get("X-Horizon-Access-Key-Required") == "true"
+
+    link_with_key = client.post(
+        "/api/devices/link/init",
+        json=link_init_payload,
+        headers={
+            "Origin": "https://localhost",
+            "X-Horizon-Access-Key": "cosmic-friends-invite-2026",
+        },
+    )
+    assert link_with_key.status_code == 201
+    assert "link_id" in link_with_key.json()
+
+
+def test_fcm_push_token_lifecycle_refresh_logout_and_device_revocation(
+    client: TestClient,
+):
+    import base64
+
+    db = client.app.state.db
+
+    # 1. Create Alice (Device #1) and Bob (Device #1)
+    alice, alice_tok = create_session(client, "AlicePush", "nebula")
+    bob, bob_tok = create_session(client, "BobPush", "pulsar")
+
+    # Reject malformed FCM token or non-android platform
+    bad_short = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": "too-short", "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert bad_short.status_code == 422
+
+    bad_chars = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": "invalid token with spaces 1234567890", "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert bad_chars.status_code == 422
+
+    bad_platform = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": "fcm_token_valid_1234567890_abcdef", "platform": "ios"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert bad_platform.status_code == 422
+
+    # 2. Register initial FCM token for Alice Device #1
+    tok_v1 = "fcm_alice_dev1_initial_token_1234567890"
+    reg_res = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": tok_v1, "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert reg_res.status_code == 200
+    assert reg_res.json()["registered"] is True
+    assert reg_res.json()["device_id"] == 1
+    assert db.get_device_push_token(alice["id"], 1)["fcm_token"] == tok_v1
+
+    # 3. Refresh token for Alice Device #1
+    tok_v2 = "fcm_alice_dev1_refreshed_token_0987654321"
+    refresh_res = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": tok_v2, "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert refresh_res.status_code == 200
+    assert db.get_device_push_token(alice["id"], 1)["fcm_token"] == tok_v2
+
+    # 4. Cross-account reassignment safety: if Bob registers the same physical device token,
+    # Alice's old binding is automatically removed
+    reassign_res = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": tok_v2, "platform": "android"},
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert reassign_res.status_code == 200
+    assert db.get_device_push_token(alice["id"], 1) is None
+    assert db.get_device_push_token(bob["id"], 1)["fcm_token"] == tok_v2
+
+    # 5. Explicit token removal via DELETE /api/session/push-token
+    del_res = client.delete(
+        "/api/session/push-token",
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["removed"] is True
+    assert del_res.json()["deleted"] is True
+    assert db.get_device_push_token(bob["id"], 1) is None
+
+    # 6. Link Alice Device #2, register push tokens on both Device #1 and Device #2,
+    # then revoke Device #2 and verify Device #2's token is purged while Device #1's remains
+    alice_b1 = _build_valid_v2_prekey_bundle(
+        alice["id"], seed_byte=0x21, spk_id=1, opk_ids=[1, 2]
+    )
+    assert (
+        client.put(
+            "/api/session/prekey-bundle",
+            json=alice_b1,
+            headers={"Authorization": f"Bearer {alice_tok}"},
+        ).status_code
+        == 200
+    )
+    link_b2 = _build_valid_v2_prekey_bundle(
+        "device-link", seed_byte=0x22, spk_id=1, opk_ids=[1, 2]
+    )
+    init_link = client.post(
+        "/api/devices/link/init",
+        json={
+            "device_name": "Alice Android Phone",
+            "link_ephemeral_pub": base64.b64encode(b"\x33" * 32).decode("ascii"),
+            "device_identity_key": link_b2["identity_key"],
+            "registration_id": link_b2["registration_id"],
+            "signed_prekey_id": link_b2["signed_prekey_id"],
+            "signed_prekey": link_b2["signed_prekey"],
+            "signed_prekey_signature": link_b2["signed_prekey_signature"],
+            "one_time_prekeys": link_b2["one_time_prekeys"],
+        },
+    ).json()
+    cert_d2 = _sign_device_cert_link(
+        user_id=alice["id"],
+        issuer_device_id=1,
+        issuer_ik_b64=alice_b1["identity_key"],
+        issuer_sig_priv=bytes([0x21 + 10]) * 32,
+        subject_device_id=2,
+        subject_ik_b64=link_b2["identity_key"],
+        issued_at="2026-03-29T12:00:00+00:00",
+    )
+    assert (
+        client.post(
+            f"/api/devices/link/{init_link['link_id']}/approve",
+            json={
+                "assigned_device_id": 2,
+                "device_certificate": [cert_d2],
+            },
+            headers={"Authorization": f"Bearer {alice_tok}"},
+        ).status_code
+        == 200
+    )
+    comp_d2 = client.post(
+        f"/api/devices/link/{init_link['link_id']}/complete",
+        json={"link_token": init_link["link_token"]},
+    ).json()
+    alice_d2_tok = comp_d2["session_token"]
+
+    client.put(
+        "/api/session/push-token",
+        json={"fcm_token": "fcm_alice_dev1_active_token_1111111111", "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    client.put(
+        "/api/session/push-token",
+        json={"fcm_token": "fcm_alice_dev2_active_token_2222222222", "platform": "android"},
+        headers={"Authorization": f"Bearer {alice_d2_tok}"},
+    )
+    assert db.get_device_push_token(alice["id"], 1) is not None
+    assert db.get_device_push_token(alice["id"], 2) is not None
+
+    # Revoke Device #2 from Device #1 -> Device #2's FCM token is deleted
+    rev_res = client.post(
+        "/api/session/devices/2/revoke",
+        json={},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert rev_res.status_code == 200
+    assert db.get_device_push_token(alice["id"], 2) is None
+    assert db.get_device_push_token(alice["id"], 1) is not None
+
+    # Logout Device #1 via DELETE /api/session -> Device #1's FCM token is deleted
+    logout_res = client.delete(
+        "/api/session",
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert logout_res.status_code == 200
+    assert db.get_device_push_token(alice["id"], 1) is None
+
+
+def test_fcm_push_content_free_payload_offline_filtering_dedup_and_unregistered_cleanup(
+    client: TestClient, monkeypatch
+):
+    import json as _json
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    # Generate an ephemeral RSA keypair for the test Firebase service account
+    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem_str = rsa_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    sa_dict = {
+        "type": "service_account",
+        "project_id": "horizonchat-test-proj",
+        "client_email": "firebase-adminsdk-test@horizonchat-test-proj.iam.gserviceaccount.com",
+        "private_key": pem_str,
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    monkeypatch.setenv("HORIZON_FCM_SERVICE_ACCOUNT_JSON", _json.dumps(sa_dict))
+    monkeypatch.setenv("HORIZON_PUSH_COOLDOWN_SECONDS", "0")
+
+    captured_fcm_requests: list[dict] = []
+    unregistered_tokens: set[str] = set()
+
+    async def mock_fcm_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.mock_fcm_oauth_token", "expires_in": 3600},
+            )
+        if str(request.url).endswith("/messages:send"):
+            body = _json.loads(request.content.decode("utf-8"))
+            captured_fcm_requests.append(
+                {
+                    "url": str(request.url),
+                    "auth": request.headers.get("Authorization"),
+                    "body": body,
+                    "raw_text": request.content.decode("utf-8"),
+                }
+            )
+            target_tok = body.get("message", {}).get("token", "")
+            if target_tok in unregistered_tokens:
+                return httpx.Response(
+                    404,
+                    json={
+                        "error": {
+                            "code": 404,
+                            "message": "Requested entity was not found.",
+                            "status": "NOT_FOUND",
+                            "details": [{"errorCode": "UNREGISTERED"}],
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"name": "projects/horizonchat-test-proj/messages/msg-1"},
+            )
+        return httpx.Response(404)
+
+    notifier = client.app.state.fcm_notifier
+    notifier._transport = httpx.MockTransport(mock_fcm_handler)
+    notifier.reload_credentials_from_env()
+    assert notifier.is_configured() is True
+
+    # Setup Alice and Bob in a shared room
+    alice, alice_tok = create_session(client, "AliceSecretName", "nebula")
+    bob, bob_tok = create_session(client, "BobSecretName", "pulsar")
+
+    bob_fcm_token = "fcm_bob_android_phone_token_998877665544332211"
+    reg = client.put(
+        "/api/session/push-token",
+        json={"fcm_token": bob_fcm_token, "platform": "android"},
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert reg.status_code == 200
+    assert reg.json()["push_enabled"] is True
+
+    room_res = client.post(
+        "/api/rooms",
+        json={"name": "UltraSecretRoomName"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    room = room_res.json()["room"]
+    room_id = room["id"]
+
+    client.post(
+        "/api/rooms/join",
+        json={"invite_code": room["invite_code"]},
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+
+    # 1. While Bob is ONLINE in the room WebSocket, Alice sending a message must NOT trigger FCM push
+    with client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{bob_tok}"],
+    ) as ws_bob:
+        ws_bob.receive_json()  # presence
+        with client.websocket_connect(
+            f"/ws/{room_id}",
+            subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+        ) as ws_alice:
+            ws_alice.receive_json()  # presence
+            ws_bob.receive_json()  # presence
+
+            v2_online_env = _build_valid_v2_envelope(
+                msg_t=3, uid="online-msg-uid-1", opk=None
+            )
+            ws_alice.send_json(
+                {
+                    "type": "message",
+                    "content": v2_online_env,
+                    "client_msg_id": "online-msg-uid-1",
+                }
+            )
+            assert ws_alice.receive_json()["type"] == "message"
+            assert ws_bob.receive_json()["type"] == "message"
+            assert len(captured_fcm_requests) == 0
+
+    # 2. Now Bob's WebSocket is closed (Bob is OFFLINE). Alice sends a message.
+    with client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+    ) as ws_alice:
+        ws_alice.receive_json()  # presence
+        v2_offline_env = _build_valid_v2_envelope(
+            msg_t=3, uid="offline-secret-uid-42", opk=None
+        )
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": v2_offline_env,
+                "client_msg_id": "offline-secret-uid-42",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+
+        # Exactly 1 FCM notification must have been sent to Bob's offline Android device
+        assert len(captured_fcm_requests) == 1
+        sent = captured_fcm_requests[0]
+        assert sent["auth"] == "Bearer ya29.mock_fcm_oauth_token"
+        msg_payload = sent["body"]["message"]
+        assert msg_payload["token"] == bob_fcm_token
+        assert msg_payload["notification"] == {
+            "title": "HorizonChat",
+            "body": "New message",
+        }
+        assert msg_payload["data"] == {"event": "new_message"}
+        assert msg_payload["android"]["collapse_key"] == "horizonchat_new_message"
+        assert (
+            msg_payload["android"]["notification"]["tag"]
+            == "horizonchat_new_message"
+        )
+        assert msg_payload["android"]["notification"]["visibility"] == "PRIVATE"
+
+        # CRITICAL PRIVACY CHECK: Verify zero metadata or content leakage in the FCM payload
+        raw_fcm_json = sent["raw_text"]
+        assert alice["id"] not in raw_fcm_json
+        assert "AliceSecretName" not in raw_fcm_json
+        assert "BobSecretName" not in raw_fcm_json
+        assert room_id not in raw_fcm_json
+        assert "UltraSecretRoomName" not in raw_fcm_json
+        assert "offline-secret-uid-42" not in raw_fcm_json
+        assert "e2ee:" not in raw_fcm_json
+
+        # 3. Duplicate retry with the same client_msg_id must NOT trigger a second FCM push
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": v2_offline_env,
+                "client_msg_id": "offline-secret-uid-42",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+        assert len(captured_fcm_requests) == 1
+
+        # 4. If FCM reports the token is UNREGISTERED (HTTP 404), the backend automatically prunes it
+        unregistered_tokens.add(bob_fcm_token)
+        v2_second_env = _build_valid_v2_envelope(
+            msg_t=3, uid="offline-secret-uid-43", opk=None
+        )
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": v2_second_env,
+                "client_msg_id": "offline-secret-uid-43",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+        assert len(captured_fcm_requests) == 2
+        assert client.app.state.db.get_device_push_token(bob["id"], 1) is None
+
+
+def test_web_push_vapid_subscription_lifecycle_aes128gcm_encryption_offline_dispatch_and_410_cleanup(
+    client: TestClient, monkeypatch
+):
+    import json as _json
+    import os as _os
+    import struct as _struct
+    import httpx
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from backend.main import _b64url_decode, _b64url_encode, generate_vapid_keypair
+
+    # 1. Generate and configure VAPID P-256 keypair (also verify HORIZON_VAPID_SUBJECT overrides JSON file placeholder)
+    import tempfile as _tempfile
+    vapid_keys = generate_vapid_keypair()
+    with _tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, encoding="utf-8"
+    ) as tf:
+        _json.dump(
+            {
+                "public_key": vapid_keys["public_key"],
+                "private_key": vapid_keys["private_key"],
+                "subject": "mailto:placeholder@horizonchat.local",
+            },
+            tf,
+        )
+        temp_vapid_path = tf.name
+
+    try:
+        monkeypatch.delenv("HORIZON_VAPID_PUBLIC_KEY", raising=False)
+        monkeypatch.delenv("HORIZON_VAPID_PRIVATE_KEY", raising=False)
+        monkeypatch.setenv("HORIZON_VAPID_KEYS_PATH", temp_vapid_path)
+        monkeypatch.setenv("HORIZON_VAPID_SUBJECT", "mailto:security@horizonchat.test")
+        monkeypatch.setenv("HORIZON_PUSH_COOLDOWN_SECONDS", "0")
+
+        web_notifier = client.app.state.web_push_notifier
+        web_notifier.reload_credentials_from_env()
+        assert web_notifier.is_configured() is True
+        assert web_notifier._subject == "mailto:security@horizonchat.test"
+    finally:
+        try:
+            _os.remove(temp_vapid_path)
+        except OSError:
+            pass
+    monkeypatch.delenv("HORIZON_VAPID_KEYS_PATH", raising=False)
+    monkeypatch.setenv("HORIZON_VAPID_PUBLIC_KEY", vapid_keys["public_key"])
+    monkeypatch.setenv("HORIZON_VAPID_PRIVATE_KEY", vapid_keys["private_key"])
+    web_notifier.reload_credentials_from_env()
+    assert web_notifier.is_configured() is True
+
+    vapid_res = client.get("/api/push/vapid-public-key")
+    assert vapid_res.status_code == 200
+    assert vapid_res.json() == {
+        "vapid_public_key": vapid_keys["public_key"],
+        "web_push_enabled": True,
+    }
+    health_res = client.get("/api/health")
+    assert health_res.status_code == 200
+    assert health_res.json()["web_push_enabled"] is True
+    assert health_res.json()["push_enabled"] is True
+
+    # 2. Generate real client P-256 ECDH keypair (p256dh) and 16-byte auth secret for Bob's iOS 16.4+ PWA
+    ua_priv = ec.generate_private_key(ec.SECP256R1())
+    ua_pub_bytes = ua_priv.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    p256dh_b64 = _b64url_encode(ua_pub_bytes)
+    auth_secret = _os.urandom(16)
+    auth_b64 = _b64url_encode(auth_secret)
+
+    alice, alice_tok = create_session(client, "AliceWebSender", "nebula")
+    bob, bob_tok = create_session(client, "BobWebRecipient", "pulsar")
+
+    # 3. Validate input rejection for SSRF/non-HTTPS endpoints and invalid keys
+    bad_http = client.put(
+        "/api/session/web-push-subscription",
+        json={
+            "endpoint": "http://web.push.apple.com/sub-12345",
+            "keys": {"p256dh": p256dh_b64, "auth": auth_b64},
+        },
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert bad_http.status_code == 422
+
+    bad_ssrf = client.put(
+        "/api/session/web-push-subscription",
+        json={
+            "endpoint": "https://127.0.0.1:8443/internal-hook",
+            "keys": {"p256dh": p256dh_b64, "auth": auth_b64},
+        },
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert bad_ssrf.status_code == 422
+
+    bad_p256dh = client.put(
+        "/api/session/web-push-subscription",
+        json={
+            "endpoint": "https://web.push.apple.com/Q1234567890abcdef",
+            "keys": {
+                "p256dh": _b64url_encode(b"\x04" + b"\x11" * 64),
+                "auth": auth_b64,
+            },
+        },
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert bad_p256dh.status_code == 422
+
+    # 4. Register valid Web Push subscription, test cross-user endpoint reassignment, removal, and re-registration
+    apple_endpoint = "https://web.push.apple.com/Q1234567890abcdef_ios_pwa"
+    reg_alice = client.put(
+        "/api/session/web-push-subscription",
+        json={
+            "endpoint": apple_endpoint,
+            "keys": {"p256dh": p256dh_b64, "auth": auth_b64},
+        },
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    assert reg_alice.status_code == 200
+    assert (
+        client.app.state.db.get_device_web_push_subscription(alice["id"], 1)["endpoint"]
+        == apple_endpoint
+    )
+
+    # Bob registers the same browser endpoint -> Alice's old binding is cleared automatically
+    reg_bob = client.put(
+        "/api/session/web-push-subscription",
+        json={
+            "endpoint": apple_endpoint,
+            "keys": {"p256dh": p256dh_b64, "auth": auth_b64},
+        },
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert reg_bob.status_code == 200
+    assert client.app.state.db.get_device_web_push_subscription(alice["id"], 1) is None
+    assert (
+        client.app.state.db.get_device_web_push_subscription(bob["id"], 1)["endpoint"]
+        == apple_endpoint
+    )
+
+    # Explicit removal and re-registration
+    del_bob = client.delete(
+        "/api/session/web-push-subscription",
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+    assert del_bob.status_code == 200
+    assert del_bob.json()["deleted"] is True
+    assert client.app.state.db.get_device_web_push_subscription(bob["id"], 1) is None
+
+    assert (
+        client.put(
+            "/api/session/web-push-subscription",
+            json={
+                "endpoint": apple_endpoint,
+                "keys": {"p256dh": p256dh_b64, "auth": auth_b64},
+            },
+            headers={"Authorization": f"Bearer {bob_tok}"},
+        ).status_code
+        == 200
+    )
+
+    # 5. Mock Web Push gateway transport and test online suppression vs offline VAPID + aes128gcm push
+    captured_web_push: list[dict] = []
+    gone_endpoints: set[str] = set()
+
+    async def mock_web_push_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        captured_web_push.append(
+            {
+                "url": url_str,
+                "headers": dict(request.headers),
+                "content": bytes(request.content),
+            }
+        )
+        if url_str in gone_endpoints:
+            return httpx.Response(410, text="Gone")
+        return httpx.Response(201)
+
+    web_notifier._transport = httpx.MockTransport(mock_web_push_handler)
+
+    room_res = client.post(
+        "/api/rooms",
+        json={"name": "PrivateWebPushRoom"},
+        headers={"Authorization": f"Bearer {alice_tok}"},
+    )
+    room = room_res.json()["room"]
+    room_id = room["id"]
+    client.post(
+        "/api/rooms/join",
+        json={"invite_code": room["invite_code"]},
+        headers={"Authorization": f"Bearer {bob_tok}"},
+    )
+
+    # While Bob is ONLINE over WebSocket, sending a message does NOT trigger Web Push
+    with client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{bob_tok}"],
+    ) as ws_bob:
+        ws_bob.receive_json()
+        with client.websocket_connect(
+            f"/ws/{room_id}",
+            subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+        ) as ws_alice:
+            ws_alice.receive_json()
+            ws_bob.receive_json()
+            ws_alice.send_json(
+                {
+                    "type": "message",
+                    "content": _build_valid_v2_envelope(
+                        msg_t=3, uid="webpush-online-1", opk=None
+                    ),
+                    "client_msg_id": "webpush-online-1",
+                }
+            )
+            assert ws_alice.receive_json()["type"] == "message"
+            assert ws_bob.receive_json()["type"] == "message"
+            assert len(captured_web_push) == 0
+
+    # Now Bob is OFFLINE; Alice sends a message -> triggers RFC 8292 VAPID + RFC 8291 aes128gcm Web Push
+    with client.websocket_connect(
+        f"/ws/{room_id}",
+        subprotocols=["horizonchat", f"bearer.{alice_tok}"],
+    ) as ws_alice:
+        ws_alice.receive_json()
+        offline_env = _build_valid_v2_envelope(
+            msg_t=3, uid="webpush-offline-secret-99", opk=None
+        )
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": offline_env,
+                "client_msg_id": "webpush-offline-secret-99",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+        assert len(captured_web_push) == 1
+
+        req_data = captured_web_push[0]
+        assert req_data["url"] == apple_endpoint
+        hdrs = {k.lower(): v for k, v in req_data["headers"].items()}
+        assert hdrs["content-encoding"] == "aes128gcm"
+        assert hdrs["urgency"] == "high"
+        assert hdrs["topic"] == "horizonchat-new-message"
+
+        # Verify RFC 8292 VAPID ES256 JWT signature and claims
+        auth_hdr = hdrs["authorization"]
+        assert auth_hdr.startswith("vapid t=")
+        jwt_part = auth_hdr.split("vapid t=", 1)[1].split(", k=", 1)[0]
+        k_part = auth_hdr.split(", k=", 1)[1]
+        assert k_part == vapid_keys["public_key"]
+
+        jwt_h, jwt_c, jwt_s = jwt_part.split(".")
+        claims = _json.loads(_b64url_decode(jwt_c).decode("utf-8"))
+        assert claims["aud"] == "https://web.push.apple.com"
+        assert claims["sub"] == "mailto:security@horizonchat.test"
+
+        sig_raw = _b64url_decode(jwt_s)
+        assert len(sig_raw) == 64
+        r_int = int.from_bytes(sig_raw[:32], "big")
+        s_int = int.from_bytes(sig_raw[32:], "big")
+        der_sig = utils.encode_dss_signature(r_int, s_int)
+        vapid_pub_key = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), _b64url_decode(vapid_keys["public_key"])
+        )
+        vapid_pub_key.verify(
+            der_sig,
+            f"{jwt_h}.{jwt_c}".encode("ascii"),
+            ec.ECDSA(hashes.SHA256()),
+        )
+
+        # Decrypt RFC 8291 aes128gcm body using Bob's client P-256 private key and auth secret
+        raw_body = req_data["content"]
+        salt = raw_body[:16]
+        rs = _struct.unpack(">I", raw_body[16:20])[0]
+        idlen = raw_body[20]
+        assert rs == 4096
+        assert idlen == 65
+        as_pub_bytes = raw_body[21:86]
+        ciphertext = raw_body[86:]
+
+        as_pub_key = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), as_pub_bytes
+        )
+        shared_secret = ua_priv.exchange(ec.ECDH(), as_pub_key)
+        ikm = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=auth_secret,
+            info=b"WebPush: info\x00" + ua_pub_bytes + as_pub_bytes,
+        ).derive(shared_secret)
+        cek = HKDF(
+            algorithm=hashes.SHA256(),
+            length=16,
+            salt=salt,
+            info=b"Content-Encoding: aes128gcm\x00",
+        ).derive(ikm)
+        nonce = HKDF(
+            algorithm=hashes.SHA256(),
+            length=12,
+            salt=salt,
+            info=b"Content-Encoding: nonce\x00",
+        ).derive(ikm)
+        padded_plain = AESGCM(cek).decrypt(nonce, ciphertext, None)
+        assert padded_plain.endswith(b"\x02")
+        plain_str = padded_plain[:-1].decode("utf-8")
+        plain_json = _json.loads(plain_str)
+
+        assert plain_json == {
+            "title": "HorizonChat",
+            "body": "New message",
+            "tag": "horizonchat_new_message",
+            "event": "new_message",
+        }
+        assert alice["id"] not in plain_str
+        assert "AliceWebSender" not in plain_str
+        assert room_id not in plain_str
+        assert "PrivateWebPushRoom" not in plain_str
+        assert "webpush-offline-secret-99" not in plain_str
+
+        # Idempotent retry with same client_msg_id must NOT trigger duplicate Web Push
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": offline_env,
+                "client_msg_id": "webpush-offline-secret-99",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+        assert len(captured_web_push) == 1
+
+        # HTTP 410 Gone from push service automatically prunes the expired Web Push subscription
+        gone_endpoints.add(apple_endpoint)
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": _build_valid_v2_envelope(
+                    msg_t=3, uid="webpush-offline-secret-100", opk=None
+                ),
+                "client_msg_id": "webpush-offline-secret-100",
+            }
+        )
+        assert ws_alice.receive_json()["type"] == "message"
+        assert len(captured_web_push) == 2
+        assert (
+            client.app.state.db.get_device_web_push_subscription(bob["id"], 1)
+            is None
+        )
+
+
+def test_trusted_proxy_client_ip_resolution_and_production_fail_fast(monkeypatch):
+    from types import SimpleNamespace
+    from backend.main import get_trusted_proxies, resolve_client_ip
+
+    def _fake_req(peer_host: str, headers: dict[str, str] | None = None):
+        lowered = {k.lower(): v for k, v in (headers or {}).items()}
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_host),
+            headers=lowered,
+        )
+
+    # 1. Default (HORIZON_TRUSTED_PROXIES unset): never trust X-Forwarded-For / X-Real-IP
+    monkeypatch.delenv("HORIZON_TRUSTED_PROXIES", raising=False)
+    assert get_trusted_proxies() == []
+    assert (
+        resolve_client_ip(
+            _fake_req(
+                "127.0.0.1",
+                {"X-Forwarded-For": "203.0.113.10", "X-Real-IP": "203.0.113.11"},
+            )
+        )
+        == "127.0.0.1"
+    )
+
+    # 2. Wildcard (*) or malformed entries fail fast with RuntimeError
+    monkeypatch.setenv("HORIZON_TRUSTED_PROXIES", "*")
+    with pytest.raises(RuntimeError, match="Wildcard"):
+        get_trusted_proxies()
+
+    monkeypatch.setenv("HORIZON_TRUSTED_PROXIES", "not-an-ip")
+    with pytest.raises(RuntimeError, match="Invalid IP or CIDR"):
+        get_trusted_proxies()
+
+    # 3. Trusted proxy configured (127.0.0.1,::1)
+    monkeypatch.setenv("HORIZON_TRUSTED_PROXIES", "127.0.0.1,::1")
+
+    # Direct connection from untrusted peer: ignore spoofed headers completely
+    assert (
+        resolve_client_ip(
+            _fake_req("198.51.100.7", {"X-Forwarded-For": "1.2.3.4"})
+        )
+        == "198.51.100.7"
+    )
+
+    # Spoofed leftmost X-Forwarded-For through trusted proxy: pick rightmost untrusted IP
+    assert (
+        resolve_client_ip(
+            _fake_req("127.0.0.1", {"X-Forwarded-For": "1.2.3.4, 203.0.113.42"})
+        )
+        == "203.0.113.42"
+    )
+
+    # Multi-hop trusted proxy chain: skip trailing trusted hops and pick rightmost untrusted IP
+    assert (
+        resolve_client_ip(
+            _fake_req(
+                "::1",
+                {"X-Forwarded-For": "1.2.3.4, 203.0.113.42, 127.0.0.1"},
+            )
+        )
+        == "203.0.113.42"
+    )
+
+    # Malformed X-Forwarded-For falls back safely to peer IP
+    assert (
+        resolve_client_ip(
+            _fake_req("127.0.0.1", {"X-Forwarded-For": "spoofed-garbage"})
+        )
+        == "127.0.0.1"
+    )
+
+    # Valid X-Real-IP used when X-Forwarded-For is absent from trusted proxy
+    assert (
+        resolve_client_ip(_fake_req("127.0.0.1", {"X-Real-IP": "203.0.113.55"}))
+        == "203.0.113.55"
+    )
+
+    # 4. Production startup fails fast on wildcard HORIZON_TRUSTED_PROXIES
+    monkeypatch.setenv("HORIZON_ENV", "production")
+    monkeypatch.setenv(
+        "HORIZON_ALLOWED_ORIGINS",
+        "https://chat.friends.example,https://localhost,capacitor://localhost",
+    )
+    monkeypatch.setenv("HORIZON_TRUSTED_PROXIES", "*")
+    with pytest.raises(RuntimeError, match="HORIZON_TRUSTED_PROXIES"):
+        create_app(db_path=":memory:")
+
+
+def test_message_delete_for_me_delete_for_everyone_authorization_and_offline_sync(
+    db_and_client,
+):
+    db_path, client = db_and_client
+    db = Database(db_path)
+    alice, alice_tok = create_session(client, "Alice-Del", "nebula")
+    bob, bob_tok = create_session(client, "Bob-Del", "pulsar")
+    charlie, charlie_tok = create_session(client, "Charlie-Outsider", "aurora")
+
+    alice_headers = {"Authorization": f"Bearer {alice_tok}"}
+    bob_headers = {"Authorization": f"Bearer {bob_tok}"}
+    charlie_headers = {"Authorization": f"Bearer {charlie_tok}"}
+
+    # Create room & join Bob
+    room = client.post(
+        "/api/rooms", json={"name": "Deletion Room"}, headers=alice_headers
+    ).json()["room"]
+    room_id = room["id"]
+    client.post(
+        "/api/rooms/join",
+        json={"invite_code": room["invite_code"]},
+        headers=bob_headers,
+    )
+
+    # Send encrypted messages from Alice and Bob over WS
+    with client.websocket_connect(
+        f"/ws/{room_id}", subprotocols=["horizonchat", f"bearer.{alice_tok}"]
+    ) as ws_alice, client.websocket_connect(
+        f"/ws/{room_id}", subprotocols=["horizonchat", f"bearer.{bob_tok}"]
+    ) as ws_bob:
+        # Drain initial presence frames
+        ws_alice.receive_json()
+        ws_alice.receive_json()
+        ws_bob.receive_json()
+
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": "e2ee:v1:AAAAAAAAAAAAAAAA:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+                "client_msg_id": "del-msg-1",
+            }
+        )
+        msg_alice_1 = ws_alice.receive_json()["message"]
+        ws_bob.receive_json()
+
+        ws_bob.send_json(
+            {
+                "type": "message",
+                "content": "e2ee:v1:BBBBBBBBBBBBBBBB:MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY=",
+                "client_msg_id": "del-msg-2",
+            }
+        )
+        msg_bob_1 = ws_bob.receive_json()["message"]
+        ws_alice.receive_json()
+
+        ws_alice.send_json(
+            {
+                "type": "message",
+                "content": "e2ee:v1:CCCCCCCCCCCCCCCC:WVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVk=",
+                "client_msg_id": "del-msg-3",
+            }
+        )
+        msg_alice_2 = ws_alice.receive_json()["message"]
+        ws_bob.receive_json()
+
+        # 1. Outsider Charlie cannot delete for me or everyone (403)
+        assert (
+            client.delete(
+                f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}?scope=me",
+                headers=charlie_headers,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.delete(
+                f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}?scope=everyone",
+                headers=charlie_headers,
+            ).status_code
+            == 403
+        )
+
+        # 2. Bob CANNOT delete Alice's message for everyone (REST 403 & WS error)
+        res_bob_everyone = client.delete(
+            f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}?scope=everyone",
+            headers=bob_headers,
+        )
+        assert res_bob_everyone.status_code == 403
+
+        ws_bob.send_json(
+            {
+                "type": "delete_message",
+                "message_id": msg_alice_1["id"],
+                "scope": "everyone",
+            }
+        )
+        err_evt = ws_bob.receive_json()
+        assert err_evt["type"] == "error"
+
+        # 3. Bob CAN delete Alice's message for himself (scope=me)
+        res_bob_me = client.delete(
+            f"/api/rooms/{room_id}/messages/{msg_alice_2['id']}?scope=me",
+            headers=bob_headers,
+        )
+        assert res_bob_me.status_code == 200
+        assert res_bob_me.json()["scope"] == "me"
+
+        # Bob's WS receives scope='me', Alice receives NOTHING for Bob's Delete-for-me
+        bob_del_me_evt = ws_bob.receive_json()
+        assert bob_del_me_evt["type"] == "message_deleted"
+        assert bob_del_me_evt["scope"] == "me"
+        assert bob_del_me_evt["message_id"] == msg_alice_2["id"]
+
+        # Verify Bob's view hides msg_alice_2 and updates last_message, while Alice still sees it intact
+        bob_hist = client.get(
+            f"/api/rooms/{room_id}/messages", headers=bob_headers
+        ).json()
+        assert [m["id"] for m in bob_hist["messages"]] == [
+            msg_alice_1["id"],
+            msg_bob_1["id"],
+        ]
+        assert msg_alice_2["id"] in bob_hist["deleted_for_me_ids"]
+
+        bob_room = client.get(f"/api/rooms/{room_id}", headers=bob_headers).json()["room"]
+        assert bob_room["last_message"]["id"] == msg_bob_1["id"]
+
+        alice_hist = client.get(
+            f"/api/rooms/{room_id}/messages", headers=alice_headers
+        ).json()
+        assert [m["id"] for m in alice_hist["messages"]] == [
+            msg_alice_1["id"],
+            msg_bob_1["id"],
+            msg_alice_2["id"],
+        ]
+        assert alice_hist["deleted_for_me_ids"] == []
+
+        # 4. Alice deletes her own message (msg_alice_1) for everyone
+        # First add a reaction to confirm reactions are cleared too
+        client.post(
+            f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}/reactions",
+            json={"emoji": "👍"},
+            headers=bob_headers,
+        )
+        ws_alice.receive_json()
+        ws_bob.receive_json()
+
+        res_alice_all = client.delete(
+            f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}?scope=everyone",
+            headers=alice_headers,
+        )
+        assert res_alice_all.status_code == 200
+        assert res_alice_all.json()["scope"] == "everyone"
+        assert res_alice_all.json()["deleted_at"]
+
+        ev_a = ws_alice.receive_json()
+        ev_b = ws_bob.receive_json()
+        assert ev_a["type"] == "message_deleted"
+        assert ev_a["scope"] == "everyone"
+        assert ev_a["message_id"] == msg_alice_1["id"]
+        assert ev_b["type"] == "message_deleted"
+        assert ev_b["scope"] == "everyone"
+        assert ev_b["message_id"] == msg_alice_1["id"]
+
+    # 5. Verify DB scrubbed ciphertext & both views see tombstone placeholder after reconnect/restart
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT content, deleted_for_everyone_at FROM messages WHERE id = ?",
+            (msg_alice_1["id"],),
+        ).fetchone()
+        assert row["content"] == ""
+        assert row["deleted_for_everyone_at"] is not None
+
+    for hdrs in (alice_headers, bob_headers):
+        hist = client.get(f"/api/rooms/{room_id}/messages", headers=hdrs).json()
+        tomb = next(m for m in hist["messages"] if m["id"] == msg_alice_1["id"])
+        assert tomb["deleted_for_everyone"] is True
+        assert tomb["content"] == ""
+        assert tomb["reactions"] == []
+        assert msg_alice_1["id"] in hist["deleted_for_everyone_ids"]
+
+    # Offline catch-up via after_seq still returns deleted_for_me_ids and deleted_for_everyone_ids
+    catchup_bob = client.get(
+        f"/api/rooms/{room_id}/messages?after_seq={msg_alice_2['seq_id']}",
+        headers=bob_headers,
+    ).json()
+    assert catchup_bob["messages"] == []
+    assert msg_alice_2["id"] in catchup_bob["deleted_for_me_ids"]
+    assert msg_alice_1["id"] in catchup_bob["deleted_for_everyone_ids"]
+
+    # Reacting to a deleted-for-everyone message is rejected
+    react_res = client.post(
+        f"/api/rooms/{room_id}/messages/{msg_alice_1['id']}/reactions",
+        json={"emoji": "❤️"},
+        headers=bob_headers,
+    )
+    assert react_res.status_code == 404
+
+
+def test_conversation_deletion_isolation_and_multi_device_sync(db_and_client):
+    db_path, client = db_and_client
+    db = Database(db_path)
+    alice, alice_d1_tok = create_session(client, "Alice-ConvDel", "nebula")
+    bob, bob_tok = create_session(client, "Bob-ConvDel", "pulsar")
+    outsider, outsider_tok = create_session(client, "Outsider-ConvDel", "cosmos")
+
+    # Provision a second active device for Alice in user_devices to verify multi-device sync
+    alice_d2_tok = "alice-device-2-sync-token-1234567890"
+    with db.connect(immediate=True) as conn:
+        from backend.database import hash_session_token, utc_now_iso
+
+        conn.execute(
+            """
+            INSERT INTO user_devices (
+                user_id, device_id, device_name, session_token, registration_id, created_at, last_active_at
+            ) VALUES (?, 2, 'Alice Phone', ?, 2, ?, ?)
+            """,
+            (alice["id"], hash_session_token(alice_d2_tok), utc_now_iso(), utc_now_iso()),
+        )
+
+    a1_headers = {"Authorization": f"Bearer {alice_d1_tok}"}
+    a2_headers = {"Authorization": f"Bearer {alice_d2_tok}"}
+    bob_headers = {"Authorization": f"Bearer {bob_tok}"}
+    out_headers = {"Authorization": f"Bearer {outsider_tok}"}
+
+    # Create Room 1 (Alice + Bob) and unrelated Room 2 (Alice only)
+    room1 = client.post(
+        "/api/rooms", json={"name": "Chat With Bob"}, headers=a1_headers
+    ).json()["room"]
+    room2 = client.post(
+        "/api/rooms", json={"name": "Unrelated Room"}, headers=a1_headers
+    ).json()["room"]
+    r1_id = room1["id"]
+    r2_id = room2["id"]
+
+    client.post(
+        "/api/rooms/join",
+        json={"invite_code": room1["invite_code"]},
+        headers=bob_headers,
+    )
+
+    # Send 2 messages in Room 1 and 1 message in Room 2
+    with client.websocket_connect(
+        f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{alice_d1_tok}"]
+    ) as ws_a1, client.websocket_connect(
+        f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{alice_d2_tok}"]
+    ) as ws_a2, client.websocket_connect(
+        f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{bob_tok}"]
+    ) as ws_bob:
+        # Drain initial presence frames
+        for _ in range(3):
+            ws_a1.receive_json()
+        for _ in range(2):
+            ws_a2.receive_json()
+        ws_bob.receive_json()
+
+        ws_a1.send_json(
+            {
+                "type": "message",
+                "content": "e2ee:v1:AAAAAAAAAAAAAAAA:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+                "client_msg_id": "conv-msg-1",
+            }
+        )
+        m1 = ws_a1.receive_json()["message"]
+        ws_a2.receive_json()
+        ws_bob.receive_json()
+
+        # Verify multi-device Delete for me sync: Alice D1 deletes m1 for me -> Alice D2 receives WS event!
+        res_me = client.delete(
+            f"/api/rooms/{r1_id}/messages/{m1['id']}?scope=me", headers=a1_headers
+        )
+        assert res_me.status_code == 200
+        a1_me_evt = ws_a1.receive_json()
+        a2_me_evt = ws_a2.receive_json()
+        assert a1_me_evt["type"] == "message_deleted" and a1_me_evt["scope"] == "me"
+        assert a2_me_evt["type"] == "message_deleted" and a2_me_evt["scope"] == "me"
+
+        # Outsider cannot delete Room 1 (403)
+        assert client.delete(f"/api/rooms/{r1_id}", headers=out_headers).status_code == 403
+
+        # Alice D1 deletes conversation Room 1 -> Alice D2 receives conversation_deleted WS event!
+        res_del_conv = client.delete(f"/api/rooms/{r1_id}", headers=a1_headers)
+        assert res_del_conv.status_code == 200
+        assert res_del_conv.json()["deleted"] is True
+        assert res_del_conv.json()["cleared_before_seq"] >= m1["seq_id"]
+
+        a1_conv_evt = ws_a1.receive_json()
+        a2_conv_evt = ws_a2.receive_json()
+        assert a1_conv_evt["type"] == "conversation_deleted"
+        assert a1_conv_evt["room_id"] == r1_id
+        assert a2_conv_evt["type"] == "conversation_deleted"
+        assert a2_conv_evt["room_id"] == r1_id
+
+    # Both of Alice's devices no longer see Room 1, while unrelated Room 2 is untouched
+    a1_rooms = [r["id"] for r in client.get("/api/rooms", headers=a1_headers).json()["rooms"]]
+    a2_rooms = [r["id"] for r in client.get("/api/rooms", headers=a2_headers).json()["rooms"]]
+    assert r1_id not in a1_rooms and r2_id in a1_rooms
+    assert r1_id not in a2_rooms and r2_id in a2_rooms
+    assert client.get(f"/api/rooms/{r1_id}", headers=a1_headers).status_code == 404
+
+    # Bob's conversation & history remain 100% untouched!
+    bob_rooms = [r["id"] for r in client.get("/api/rooms", headers=bob_headers).json()["rooms"]]
+    assert r1_id in bob_rooms
+    bob_msgs = client.get(f"/api/rooms/{r1_id}/messages", headers=bob_headers).json()["messages"]
+    assert [m["id"] for m in bob_msgs] == [m1["id"]]
+
+    # If Bob sends a brand-new message later, Alice sees ONLY the new message (old history never reappears!)
+    with client.websocket_connect(
+        f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{bob_tok}"]
+    ) as ws_bob2:
+        ws_bob2.receive_json()
+        ws_bob2.send_json(
+            {
+                "type": "message",
+                "content": "e2ee:v1:DDDDDDDDDDDDDDDD:TkVXX01FU1NBR0VfQUZURVJfREVMRVRF",
+                "client_msg_id": "conv-msg-after-del",
+            }
+        )
+        m_new = ws_bob2.receive_json()["message"]
+
+    alice_msgs_after = client.get(
+        f"/api/rooms/{r1_id}/messages", headers=a1_headers
+    ).json()["messages"]
+    assert [m["id"] for m in alice_msgs_after] == [m_new["id"]]
+    # Bob still has both old and new messages
+    bob_msgs_after = client.get(
+        f"/api/rooms/{r1_id}/messages", headers=bob_headers
+    ).json()["messages"]
+    assert [m["id"] for m in bob_msgs_after] == [m1["id"], m_new["id"]]
+
+
+def test_chat_history_persistence_across_server_restart_session_restore_and_pagination(
+    tmp_path,
+):
+    db_file = str(tmp_path / "restart_persist.db")
+
+    # --- Server Instance 1: Create sessions, rooms, messages, and deletions ---
+    app1 = create_app(db_path=db_file)
+    with TestClient(app1) as client1:
+        alice, alice_tok = create_session(client1, "Alice-Persist", "nebula")
+        bob, bob_tok = create_session(client1, "Bob-Persist", "pulsar")
+        a_hdrs = {"Authorization": f"Bearer {alice_tok}"}
+        b_hdrs = {"Authorization": f"Bearer {bob_tok}"}
+
+        room1 = client1.post(
+            "/api/rooms", json={"name": "Persistent Chat"}, headers=a_hdrs
+        ).json()["room"]
+        room2 = client1.post(
+            "/api/rooms", json={"name": "Deleted For Alice"}, headers=a_hdrs
+        ).json()["room"]
+        r1_id, r2_id = room1["id"], room2["id"]
+
+        client1.post(
+            "/api/rooms/join",
+            json={"invite_code": room1["invite_code"]},
+            headers=b_hdrs,
+        )
+        client1.post(
+            "/api/rooms/join",
+            json={"invite_code": room2["invite_code"]},
+            headers=b_hdrs,
+        )
+
+        sent_r1 = []
+        with client1.websocket_connect(
+            f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{alice_tok}"]
+        ) as ws_a, client1.websocket_connect(
+            f"/ws/{r1_id}", subprotocols=["horizonchat", f"bearer.{bob_tok}"]
+        ) as ws_b:
+            ws_a.receive_json()
+            ws_a.receive_json()
+            ws_b.receive_json()
+
+            import base64
+
+            for idx in range(5):
+                sender_ws = ws_a if idx % 2 == 0 else ws_b
+                peer_ws = ws_b if idx % 2 == 0 else ws_a
+                ct_b64 = base64.b64encode(
+                    f"PERSIST_CIPHERTEXT_PAYLOAD_{idx:02d}".encode("utf-8")
+                ).decode("ascii")
+                sender_ws.send_json(
+                    {
+                        "type": "message",
+                        "content": f"e2ee:v1:AAAAAAAAAAAAAAAA:{ct_b64}",
+                        "client_msg_id": f"persist-uid-{idx}",
+                    }
+                )
+                msg_obj = sender_ws.receive_json()["message"]
+                peer_ws.receive_json()
+                sent_r1.append(msg_obj)
+
+        # Alice deletes msg[1] (Bob's) for me, msg[2] (Alice's) for everyone, and deletes room2
+        assert (
+            client1.delete(
+                f"/api/rooms/{r1_id}/messages/{sent_r1[1]['id']}?scope=me",
+                headers=a_hdrs,
+            ).status_code
+            == 200
+        )
+        assert (
+            client1.delete(
+                f"/api/rooms/{r1_id}/messages/{sent_r1[2]['id']}?scope=everyone",
+                headers=a_hdrs,
+            ).status_code
+            == 200
+        )
+        assert client1.delete(f"/api/rooms/{r2_id}", headers=a_hdrs).status_code == 200
+
+    # --- Server Instance 2 (full app/DB restart against same SQLite file) ---
+    app2 = create_app(db_path=db_file)
+    with TestClient(app2) as client2:
+        # Session restoration returns the exact same users without creating duplicates
+        res_a = client2.post("/api/session", json={}, headers=a_hdrs)
+        res_b = client2.post("/api/session", json={}, headers=b_hdrs)
+        assert res_a.status_code == 200
+        assert res_b.status_code == 200
+        assert res_a.json()["user"]["id"] == alice["id"]
+        assert res_b.json()["user"]["id"] == bob["id"]
+        assert res_a.json()["session_token"] == alice_tok
+
+        # Existing rooms restored; deleted room stays deleted for Alice only
+        a_rooms = client2.get("/api/rooms", headers=a_hdrs).json()["rooms"]
+        b_rooms = client2.get("/api/rooms", headers=b_hdrs).json()["rooms"]
+        assert [r["id"] for r in a_rooms] == [r1_id]
+        assert set(r["id"] for r in b_rooms) == {r1_id, r2_id}
+
+        # Pagination via before_seq + full history returns exact expected messages & tombstones
+        page_latest = client2.get(
+            f"/api/rooms/{r1_id}/messages?limit=2", headers=a_hdrs
+        ).json()
+        assert page_latest["has_more"] is True
+        assert [m["id"] for m in page_latest["messages"]] == [
+            sent_r1[3]["id"],
+            sent_r1[4]["id"],
+        ]
+
+        oldest_seq = page_latest["messages"][0]["seq_id"]
+        page_older = client2.get(
+            f"/api/rooms/{r1_id}/messages?before_seq={oldest_seq}&limit=10",
+            headers=a_hdrs,
+        ).json()
+        assert page_older["has_more"] is False
+        assert [m["id"] for m in page_older["messages"]] == [
+            sent_r1[0]["id"],
+            sent_r1[2]["id"],
+        ]
+        # msg[1] (Delete for me) stays hidden; msg[2] (Delete for everyone) remains tombstone
+        assert sent_r1[1]["id"] in page_older["deleted_for_me_ids"]
+        assert sent_r1[2]["id"] in page_older["deleted_for_everyone_ids"]
+        tomb = page_older["messages"][1]
+        assert tomb["deleted_for_everyone"] is True
+        assert tomb["content"] == ""
+
+        # Bob still sees msg[1] (which Alice deleted only for herself)
+        b_msgs = client2.get(
+            f"/api/rooms/{r1_id}/messages", headers=b_hdrs
+        ).json()["messages"]
+        assert sent_r1[1]["id"] in [m["id"] for m in b_msgs]
+
+
+def test_expanded_avatar_presets_and_wikimedia_csp_headers(client: TestClient):
+    user, token = create_session(client, display_name="NovaDesign", avatar="bot-atlas")
+    assert user["avatar"] == "bot-atlas"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    for preset_id in (
+        "fox-kitsune",
+        "adv-astra",
+        "pix-glitch",
+        "geo-prism",
+        "fun-starlight",
+    ):
+        res = client.patch(
+            "/api/session/profile",
+            json={"display_name": "NovaDesign", "avatar": preset_id},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert res.json()["user"]["avatar"] == preset_id
+
+    # Verify CSP removes discontinued tenor.googleapis.com and allows Wikimedia Commons
+    csp = res.headers.get("Content-Security-Policy", "")
+    assert "tenor.googleapis.com" not in csp
+    assert "https://commons.wikimedia.org" in csp
+    assert "https://upload.wikimedia.org" in csp
+
+
+
 
 
 

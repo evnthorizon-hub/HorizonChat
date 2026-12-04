@@ -26,13 +26,21 @@ import {
   setPeerKeyTrustDecision,
   verifySignedPreKeySignature,
   withUserCryptoLock,
+  buildDeviceLinkApprovalPayload,
+  finalizeLinkedDeviceSession,
+  hasActiveMultiDeviceSessionsV2,
+  preparePendingDeviceLinkState,
+  signDeviceCertificateLink,
+  verifyDeviceCertificateChain,
 } from '../crypto';
 
 describe('Phase 5.1/5.2 E2EE v2 Signal Protocol (X3DH + Double Ratchet)', () => {
   beforeEach(async () => {
     window.localStorage.clear();
-    await purgeAllUserSignalStateV2('11111111-1111-4111-8111-111111111111');
-    await purgeAllUserSignalStateV2('22222222-2222-4222-8222-222222222222');
+    await purgeAllUserSignalStateV2('11111111-1111-4111-8111-111111111111', 1);
+    await purgeAllUserSignalStateV2('11111111-1111-4111-8111-111111111111', 2);
+    await purgeAllUserSignalStateV2('22222222-2222-4222-8222-222222222222', 1);
+    await purgeAllUserSignalStateV2('22222222-2222-4222-8222-222222222222', 2);
   });
 
   const ALICE_ID = '11111111-1111-4111-8111-111111111111';
@@ -803,5 +811,306 @@ describe('Phase 5.1/5.2 E2EE v2 Signal Protocol (X3DH + Double Ratchet)', () => 
 
     expect(bytesToBase64(t1)).not.toBe(bytesToBase64(tWrongRoom));
     expect(bytesToBase64(t1)).not.toBe(bytesToBase64(tSwappedRoles));
+  });
+
+  it('supports Phase 2 multi-device E2EE fanout (Alice-PC, Alice-Phone, Bob-PC), 100-message encrypted history sync, companion-device sent-message decryption, and rogue device rejection', async () => {
+    // 1. Initialize Alice-PC (device #1) and Bob-PC (device #1)
+    const alicePc = await initOrLoadSignalBundle(ALICE_ID, { deviceId: 1 });
+    const bobPc = await initOrLoadSignalBundle(BOB_ID, { deviceId: 1 });
+
+    const bobPcBundle: PeerPreKeyBundle = {
+      user_id: BOB_ID,
+      device_id: 1,
+      registration_id: bobPc.identity.registrationId,
+      identity_key: bobPc.identity.identityKeyB64,
+      device_identity_key: bobPc.identity.identityKeyB64,
+      signed_prekey_id: bobPc.uploadPayload!.signed_prekey_id,
+      signed_prekey: bobPc.uploadPayload!.signed_prekey,
+      signed_prekey_signature: bobPc.uploadPayload!.signed_prekey_signature,
+      one_time_prekey: bobPc.uploadPayload!.one_time_prekeys[0],
+    };
+
+    // 2. Alice-PC sends 105 messages to Bob-PC before Alice-Phone is linked
+    for (let i = 1; i <= 105; i++) {
+      const sent = await encryptRoomMessageV2({
+        userId: ALICE_ID,
+        selfDeviceId: 1,
+        roomId: ROOM_ID,
+        peerId: BOB_ID,
+        peerIdentityKey: bobPc.identity.identityKeyB64,
+        peerBundleIfNoSession: i === 1 ? bobPcBundle : null,
+        contentType: 'text',
+        textBody: `Historical message #${i}`,
+      });
+      await acknowledgeSentMessageV2({
+        userId: ALICE_ID,
+        selfDeviceId: 1,
+        roomId: ROOM_ID,
+        clientMsgUid: sent.clientMsgUid,
+        serverMessageId: `srv-hist-${i}`,
+      });
+    }
+
+    // 3. Link Alice-Phone (device #2) approved by Alice-PC (device #1) with encrypted recent history sync (capped at last 100 messages/room)
+    const pendingPhone = preparePendingDeviceLinkState('Alice Phone');
+    const linkId = 'link-uuid-alice-phone-2';
+
+    const approval = await buildDeviceLinkApprovalPayload({
+      userId: ALICE_ID,
+      approverDeviceId: 1,
+      accountIdentityKeyB64: alicePc.identity.identityKeyB64,
+      linkId,
+      assignedDeviceId: 2,
+      newDeviceIdentityKeyB64: pendingPhone.deviceIdentityKeyB64,
+      linkEphemeralPubB64: pendingPhone.linkEphemeralPubB64,
+    });
+    expect(approval.syncedMessageCount).toBe(100);
+    expect(
+      verifyDeviceCertificateChain({
+        userId: ALICE_ID,
+        accountIdentityKeyB64: alicePc.identity.identityKeyB64,
+        targetDeviceId: 2,
+        targetDeviceIdentityKeyB64: pendingPhone.deviceIdentityKeyB64,
+        certificate: approval.device_certificate,
+      })
+    ).toBe(true);
+
+    const finalizedPhone = await finalizeLinkedDeviceSession({
+      userId: ALICE_ID,
+      deviceId: 2,
+      accountIdentityKeyB64: alicePc.identity.identityKeyB64,
+      deviceCertificate: approval.device_certificate,
+      pendingBundle: pendingPhone,
+      linkId,
+      approverEphemeralPubB64: approval.approver_ephemeral_pub,
+      encryptedSyncPayloadB64: approval.encrypted_sync_payload,
+    });
+    expect(finalizedPhone.importedMessageCount).toBe(100);
+
+    // Verify Alice-Phone has messages #6..#105 in its local decrypted cache, while #1..#5 were pruned by the 100-message limit
+    const syncedOldest = await getCachedDecryptedMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 2,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-hist-5',
+    });
+    expect(syncedOldest).toBeNull();
+
+    const syncedNewest = await getCachedDecryptedMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 2,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-hist-105',
+    });
+    expect(syncedNewest?.text).toBe('Historical message #105');
+
+    // 4. Multi-device fanout: Alice-PC (device #1) sends a new message fanned out to Bob-PC (#1) AND Alice-Phone (#2)
+    const aliceDevices = [
+      {
+        device_id: 1,
+        device_name: 'Primary Device',
+        registration_id: alicePc.identity.registrationId,
+        device_identity_key: alicePc.identity.identityKeyB64,
+        device_certificate: null,
+        signed_prekey_id: alicePc.uploadPayload!.signed_prekey_id,
+        signed_prekey: alicePc.uploadPayload!.signed_prekey,
+        signed_prekey_signature: alicePc.uploadPayload!.signed_prekey_signature,
+      },
+      {
+        device_id: 2,
+        device_name: 'Alice Phone',
+        registration_id: finalizedPhone.identity.registrationId,
+        device_identity_key: finalizedPhone.identity.identityKeyB64,
+        device_certificate: approval.device_certificate,
+        signed_prekey_id: finalizedPhone.uploadPayload.signed_prekey_id,
+        signed_prekey: finalizedPhone.uploadPayload.signed_prekey,
+        signed_prekey_signature:
+          finalizedPhone.uploadPayload.signed_prekey_signature,
+      },
+    ];
+
+    const alicePhoneBundle: PeerPreKeyBundle = {
+      user_id: ALICE_ID,
+      device_id: 2,
+      registration_id: finalizedPhone.identity.registrationId,
+      account_identity_key: alicePc.identity.identityKeyB64,
+      identity_key: finalizedPhone.identity.identityKeyB64,
+      device_identity_key: finalizedPhone.identity.identityKeyB64,
+      device_certificate: approval.device_certificate,
+      signed_prekey_id: finalizedPhone.uploadPayload.signed_prekey_id,
+      signed_prekey: finalizedPhone.uploadPayload.signed_prekey,
+      signed_prekey_signature:
+        finalizedPhone.uploadPayload.signed_prekey_signature,
+      one_time_prekey: pendingPhone.initPayload.one_time_prekeys[0],
+    };
+
+    // Before establishing session with Alice-Phone (#2), hasActiveMultiDeviceSessionsV2 returns false
+    expect(
+      await hasActiveMultiDeviceSessionsV2({
+        userId: ALICE_ID,
+        selfDeviceId: 1,
+        roomId: ROOM_ID,
+        peerId: BOB_ID,
+        peerIdentityKey: bobPc.identity.identityKeyB64,
+        selfDevices: aliceDevices,
+      })
+    ).toBe(false);
+
+    const fanoutFromAlicePc = await encryptRoomMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 1,
+      selfAccountIdentityKey: alicePc.identity.identityKeyB64,
+      roomId: ROOM_ID,
+      peerId: BOB_ID,
+      peerIdentityKey: bobPc.identity.identityKeyB64,
+      selfDevices: aliceDevices,
+      selfCompanionBundles: [alicePhoneBundle],
+      contentType: 'text',
+      textBody: 'Hello Bob and my linked Alice-Phone!',
+    });
+    expect(fanoutFromAlicePc.envelope.startsWith('e2ee:v2:m:')).toBe(true);
+
+    // After sending, Alice-PC now has active pairwise sessions with BOTH Bob-PC (#1) and Alice-Phone (#2)
+    expect(
+      await hasActiveMultiDeviceSessionsV2({
+        userId: ALICE_ID,
+        selfDeviceId: 1,
+        roomId: ROOM_ID,
+        peerId: BOB_ID,
+        peerIdentityKey: bobPc.identity.identityKeyB64,
+        selfDevices: aliceDevices,
+      })
+    ).toBe(true);
+
+    // Both Bob-PC (#1) AND Alice-Phone (#2) decrypt the multi-device envelope!
+    const bobDec = await decryptRoomMessageV2({
+      userId: BOB_ID,
+      selfDeviceId: 1,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-multi-1',
+      senderId: ALICE_ID,
+      senderDeviceId: 1,
+      expectedMessageType: 'text',
+      expectedPeerIdentityKey: alicePc.identity.identityKeyB64,
+      senderDevices: aliceDevices,
+      envelope: fanoutFromAlicePc.envelope,
+    });
+    expect(bobDec.decryptionFailed).toBe(false);
+    expect(bobDec.cachedEntry?.text).toBe('Hello Bob and my linked Alice-Phone!');
+
+    const alicePhoneDec = await decryptRoomMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 2,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-multi-1',
+      senderId: ALICE_ID,
+      senderDeviceId: 1,
+      expectedMessageType: 'text',
+      expectedPeerIdentityKey: alicePc.identity.identityKeyB64,
+      senderDevices: aliceDevices,
+      envelope: fanoutFromAlicePc.envelope,
+    });
+    expect(alicePhoneDec.decryptionFailed).toBe(false);
+    expect(alicePhoneDec.cachedEntry?.text).toBe(
+      'Hello Bob and my linked Alice-Phone!'
+    );
+
+    // 5. Alice-Phone (#2) replies -> fanned out to Bob-PC (#1) and Alice-PC (#1)
+    const bobPcBundleForPhone: PeerPreKeyBundle = {
+      ...bobPcBundle,
+      one_time_prekey: bobPc.uploadPayload!.one_time_prekeys[1],
+    };
+    const replyFromAlicePhone = await encryptRoomMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 2,
+      selfAccountIdentityKey: alicePc.identity.identityKeyB64,
+      roomId: ROOM_ID,
+      peerId: BOB_ID,
+      peerIdentityKey: bobPc.identity.identityKeyB64,
+      peerDeviceBundles: [bobPcBundleForPhone],
+      selfDevices: aliceDevices,
+      contentType: 'text',
+      textBody: 'Sent from Alice-Phone (#2) to Bob-PC and Alice-PC!',
+    });
+
+    const bobDecFromPhone = await decryptRoomMessageV2({
+      userId: BOB_ID,
+      selfDeviceId: 1,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-multi-2',
+      senderId: ALICE_ID,
+      senderDeviceId: 2,
+      expectedMessageType: 'text',
+      expectedPeerIdentityKey: alicePc.identity.identityKeyB64,
+      senderDevices: aliceDevices,
+      envelope: replyFromAlicePhone.envelope,
+    });
+    expect(bobDecFromPhone.decryptionFailed).toBe(false);
+    expect(bobDecFromPhone.cachedEntry?.text).toBe(
+      'Sent from Alice-Phone (#2) to Bob-PC and Alice-PC!'
+    );
+
+    const alicePcDecFromPhone = await decryptRoomMessageV2({
+      userId: ALICE_ID,
+      selfDeviceId: 1,
+      roomId: ROOM_ID,
+      serverMessageId: 'srv-multi-2',
+      senderId: ALICE_ID,
+      senderDeviceId: 2,
+      expectedMessageType: 'text',
+      expectedPeerIdentityKey: alicePc.identity.identityKeyB64,
+      senderDevices: aliceDevices,
+      envelope: replyFromAlicePhone.envelope,
+    });
+    expect(alicePcDecFromPhone.decryptionFailed).toBe(false);
+    expect(alicePcDecFromPhone.cachedEntry?.text).toBe(
+      'Sent from Alice-Phone (#2) to Bob-PC and Alice-PC!'
+    );
+
+    // 6. Rogue device certificate rejection: if server injects a rogue device #3 with a forged certificate, encryption refuses!
+    const roguePending = preparePendingDeviceLinkState('Rogue Device');
+    const forgedCert = [
+      signDeviceCertificateLink({
+        userId: BOB_ID,
+        issuerDeviceId: 1,
+        issuerIdentityKeyB64: bobPc.identity.identityKeyB64,
+        issuerSigPrivB64: roguePending.ikSigPrivB64, // signed by rogue key instead of Bob's key!
+        subjectDeviceId: 3,
+        subjectIdentityKeyB64: roguePending.deviceIdentityKeyB64,
+      }),
+    ];
+    await expect(
+      encryptRoomMessageV2({
+        userId: ALICE_ID,
+        selfDeviceId: 1,
+        roomId: ROOM_ID,
+        peerId: BOB_ID,
+        peerIdentityKey: bobPc.identity.identityKeyB64,
+        peerDevices: [
+          {
+            device_id: 1,
+            device_name: 'Bob PC',
+            registration_id: bobPc.identity.registrationId,
+            device_identity_key: bobPc.identity.identityKeyB64,
+            signed_prekey_id: 1,
+            signed_prekey: bobPc.uploadPayload!.signed_prekey,
+            signed_prekey_signature:
+              bobPc.uploadPayload!.signed_prekey_signature,
+          },
+          {
+            device_id: 3,
+            device_name: 'Rogue Injected Device',
+            registration_id: 999,
+            device_identity_key: roguePending.deviceIdentityKeyB64,
+            device_certificate: forgedCert,
+            signed_prekey_id: 1,
+            signed_prekey: roguePending.spkRecord.pubB64,
+            signed_prekey_signature: roguePending.spkRecord.signatureB64,
+          },
+        ],
+        contentType: 'text',
+        textBody: 'Must never encrypt to rogue device',
+      })
+    ).rejects.toThrow(/Untrusted or invalid device certificate/);
   });
 });

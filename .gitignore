@@ -37,6 +37,18 @@ pnpm-debug.log*
 *.pem
 *.key
 *.crt
+*.jks
+*.keystore
+keystore.properties
+android-signing.properties
+*.apk
+*.aab
+releases/
+google-services.json
+*firebase-adminsdk*.json
+*fcm-service-account*.json
+*service-account*.json
+*vapid-keys*.json
 
 # OS & Editor files
 .DS_Store

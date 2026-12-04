@@ -6,7 +6,60 @@ export type AvatarPresetId =
   | 'eclipse'
   | 'cosmos'
   | 'aurora'
-  | 'vortex';
+  | 'vortex'
+  | 'bot-atlas'
+  | 'bot-nova'
+  | 'bot-cipher'
+  | 'bot-echo'
+  | 'bot-volt'
+  | 'adv-astra'
+  | 'adv-orion'
+  | 'adv-lyra'
+  | 'thumb-zen'
+  | 'thumb-spark'
+  | 'fox-kitsune'
+  | 'owl-athena'
+  | 'cat-neko'
+  | 'fun-blaze'
+  | 'fun-starlight'
+  | 'pix-glitch'
+  | 'pix-knight'
+  | 'geo-prism'
+  | 'geo-mirage'
+  | 'geo-zenith';
+
+export interface DeviceCertificateLinkV2 {
+  issuer_device_id: number;
+  issuer_identity_key: string;
+  subject_device_id: number;
+  subject_identity_key: string;
+  issued_at: string;
+  signature: string;
+}
+
+export interface UserDeviceInfo {
+  device_id: number;
+  device_name: string;
+  registration_id: number;
+  device_identity_key: string | null;
+  device_certificate?: DeviceCertificateLinkV2[] | null;
+  signed_prekey_id: number | null;
+  signed_prekey: string | null;
+  signed_prekey_signature: string | null;
+  signed_prekey_updated_at?: string | null;
+  created_at?: string;
+  last_active_at?: string | null;
+  is_current?: boolean;
+}
+
+export interface RevokedDeviceInfo {
+  device_id: number;
+  device_name: string;
+  device_identity_key: string | null;
+  revoked_at: string;
+  revoked_by_device_id?: number | null;
+  revocation_signature?: string | null;
+}
 
 export interface UserProfile {
   id: string;
@@ -19,6 +72,12 @@ export interface UserProfile {
   signed_prekey?: string | null;
   signed_prekey_signature?: string | null;
   signed_prekey_updated_at?: string | null;
+  device_id?: number;
+  device_name?: string;
+  device_identity_key?: string | null;
+  device_certificate?: DeviceCertificateLinkV2[] | null;
+  devices?: UserDeviceInfo[];
+  revoked_devices?: RevokedDeviceInfo[];
   created_at?: string;
 }
 
@@ -33,6 +92,8 @@ export interface RoomMember {
   signed_prekey?: string | null;
   signed_prekey_signature?: string | null;
   signed_prekey_updated_at?: string | null;
+  devices?: UserDeviceInfo[];
+  revoked_devices?: RevokedDeviceInfo[];
   joined_at?: string;
   online?: boolean;
 }
@@ -47,6 +108,7 @@ export interface DecryptedVoiceData {
   audioUrl: string;
   duration: number;
   waveform: number[];
+  mimeType?: string;
 }
 
 export interface DecryptedGifData {
@@ -67,6 +129,7 @@ export interface ChatMessage {
   seq_id?: number;
   room_id: string;
   sender_id: string;
+  sender_device_id?: number;
   sender_name: string;
   sender_avatar: string;
   content: string;
@@ -75,6 +138,8 @@ export interface ChatMessage {
   reply_to_id?: string | null;
   delivered_at?: string | null;
   read_at?: string | null;
+  deleted_for_everyone?: boolean;
+  deleted_for_everyone_at?: string | null;
   reactions?: MessageReaction[];
   created_at: string;
   client_msg_id?: string | null;
@@ -149,10 +214,23 @@ export type WsIncomingEvent =
       type: 'message_deleted';
       room_id: string;
       message_id: string;
+      scope?: 'me' | 'everyone';
+      deleted_at?: string | null;
+    }
+  | {
+      type: 'conversation_deleted';
+      room_id: string;
+      cleared_before_seq?: number;
     }
   | {
       type: 'prekeys_low';
       remaining_opks: number;
+      device_id?: number;
+    }
+  | {
+      type: 'session_revoked';
+      device_id: number;
+      message: string;
     }
   | {
       type: 'pong';

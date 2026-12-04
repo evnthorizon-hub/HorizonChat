@@ -3,8 +3,12 @@ import {
   computeSafetyNumberV2,
   isValidV2IdentityKeyBase64,
 } from './signalProtocol';
+import { SAFE_GIF_URL_ALLOWLIST_RE } from './gifProvider';
+import { getStickerById } from './stickers';
 
 export * from './signalProtocol';
+export * from './gifProvider';
+export * from './stickers';
 
 const E2EE_STORAGE_PREFIX = 'horizonchat_e2ee_keypair_';
 const PEER_TRUST_STORAGE_PREFIX = 'horizonchat_peer_trust_';
@@ -29,10 +33,12 @@ const SAFE_IMAGE_DATA_URL_RE =
 const SAFE_AUDIO_DATA_URL_RE =
   /^data:audio\/(webm|ogg|wav|mp4|mpeg);base64,[A-Za-z0-9+/=]+$/;
 
-// Restrict GIF URLs strictly to inline base64 data URLs or official Tenor CDN media hosts
-// to prevent arbitrary third-party tracking pixels from deanonymizing user IPs.
-const SAFE_GIF_URL_RE =
-  /^(data:image\/gif;base64,[A-Za-z0-9+/=]+|https:\/\/(media|media1|c)\.tenor\.com\/[A-Za-z0-9/_.-]+)$/;
+const SAFE_STICKER_DATA_OR_LOCAL_URL_RE =
+  /^(data:image\/(svg\+xml|png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+|\/stickers\/[A-Za-z0-9/_.-]+\.(webp|png|gif|svg))$/;
+
+// Restrict GIF URLs strictly to inline base64 data URLs, local bundled /gifs/*,
+// Wikimedia Commons media hosts, or legacy Tenor CDN hosts for historical messages.
+const SAFE_GIF_URL_RE = SAFE_GIF_URL_ALLOWLIST_RE;
 
 // Standard 27-byte ASN.1 DER SubjectPublicKeyInfo header for uncompressed P-256 (prime256v1) ECDH public key
 const ECDH_P256_SPKI_PREFIX = new Uint8Array([
@@ -226,10 +232,87 @@ export function parseDecryptedImagePayload(decryptedText: string): {
   return { imageUrl: null, caption: '' };
 }
 
+export const ALLOWED_AUDIO_MIMES = [
+  'audio/mp4',
+  'audio/webm',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+] as const;
+
+export const PREFERRED_MEDIA_RECORDER_MIME_TYPES = [
+  'audio/mp4;codecs=mp4a.40.2',
+  'audio/mp4',
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/ogg',
+] as const;
+
+export function normalizeSupportedAudioMime(rawMime?: string | null): string | null {
+  if (typeof rawMime !== 'string') return null;
+  const base = rawMime.toLowerCase().split(';')[0].trim();
+  return (ALLOWED_AUDIO_MIMES as readonly string[]).includes(base) ? base : null;
+}
+
+export function extractAudioMimeFromDataUrl(dataUrl: string): string | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:audio/')) {
+    return null;
+  }
+  const semiIdx = dataUrl.indexOf(';');
+  if (semiIdx < 5) return null;
+  return normalizeSupportedAudioMime(dataUrl.slice(5, semiIdx));
+}
+
+/**
+ * Negotiate the best MediaRecorder audio MIME type supported by the current browser.
+ * Prefers `audio/mp4` (AAC) first because it is playable across iOS Safari, Android Chrome,
+ * and modern desktop browsers, before falling back to `audio/webm` or `audio/ogg`.
+ */
+export function selectSupportedAudioMimeType(
+  isTypeSupportedFn?: ((mime: string) => boolean) | null
+): {
+  recorderMimeType: string;
+  normalizedMimeType: string;
+} {
+  const checkFn =
+    typeof isTypeSupportedFn === 'function'
+      ? isTypeSupportedFn
+      : typeof window !== 'undefined' &&
+          typeof window.MediaRecorder !== 'undefined' &&
+          typeof window.MediaRecorder.isTypeSupported === 'function'
+        ? (m: string) => window.MediaRecorder.isTypeSupported(m)
+        : null;
+
+  if (checkFn) {
+    for (const candidate of PREFERRED_MEDIA_RECORDER_MIME_TYPES) {
+      try {
+        if (checkFn(candidate)) {
+          const normalized = normalizeSupportedAudioMime(candidate);
+          if (normalized) {
+            return {
+              recorderMimeType: candidate,
+              normalizedMimeType: normalized,
+            };
+          }
+        }
+      } catch {
+        // Ignore browser exceptions on unsupported MIME strings
+      }
+    }
+  }
+
+  return {
+    recorderMimeType: '',
+    normalizedMimeType: 'audio/webm',
+  };
+}
+
 export function parseDecryptedVoicePayload(decryptedText: string): {
   audioUrl: string;
   duration: number;
   waveform: number[];
+  mimeType: string;
 } | null {
   try {
     const parsed = JSON.parse(decryptedText) as {
@@ -237,6 +320,7 @@ export function parseDecryptedVoicePayload(decryptedText: string): {
       dataUrl?: string;
       duration?: number;
       waveform?: unknown[];
+      mimeType?: string;
     };
     if (
       parsed &&
@@ -244,6 +328,10 @@ export function parseDecryptedVoicePayload(decryptedText: string): {
       typeof parsed.dataUrl === 'string' &&
       SAFE_AUDIO_DATA_URL_RE.test(parsed.dataUrl)
     ) {
+      const extractedMime =
+        extractAudioMimeFromDataUrl(parsed.dataUrl) ||
+        normalizeSupportedAudioMime(parsed.mimeType) ||
+        'audio/wav';
       const duration =
         typeof parsed.duration === 'number' &&
         Number.isFinite(parsed.duration) &&
@@ -264,6 +352,7 @@ export function parseDecryptedVoicePayload(decryptedText: string): {
         audioUrl: parsed.dataUrl,
         duration,
         waveform,
+        mimeType: extractedMime,
       };
     }
   } catch {
@@ -302,268 +391,9 @@ export function parseDecryptedGifPayload(decryptedText: string): {
   return null;
 }
 
-export interface StickerDefinition {
-  id: string;
-  packId: 'cosmic' | 'cyber' | 'vibes';
-  packName: string;
-  label: string;
-  animated: boolean;
-  svgDataUrl: string;
-}
-
-function makeSvgDataUrl(svg: string): string {
-  return `data:image/svg+xml;base64,${btoa(svg)}`;
-}
-
-export const STICKER_CATALOG: StickerDefinition[] = [
-  {
-    id: 'cosmic-rocket',
-    packId: 'cosmic',
-    packName: 'Cosmic Voyagers',
-    label: 'Warp Rocket',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#c084fc"/><stop offset="100%" stop-color="#ec4899"/></linearGradient></defs><circle cx="60" cy="60" r="52" fill="#1b1035" stroke="#a855f7" stroke-width="3"/><g><animateTransform attributeName="transform" type="translate" values="0,2;0,-4;0,2" dur="1.4s" repeatCount="indefinite"/><path d="M60 22 C75 40 78 65 72 80 L48 80 C42 65 45 40 60 22 Z" fill="url(#g1)"/><circle cx="60" cy="52" r="9" fill="#0b0714" stroke="#f3e8ff" stroke-width="2"/><polygon points="52,80 60,102 68,80" fill="#f59e0b"><animate attributeName="opacity" values="1;0.4;1" dur="0.4s" repeatCount="indefinite"/></polygon></g></svg>`
-    ),
-  },
-  {
-    id: 'cosmic-planet',
-    packId: 'cosmic',
-    packName: 'Cosmic Voyagers',
-    label: 'Ringed Saturn',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#170e2e" stroke="#8b5cf6" stroke-width="3"/><circle cx="60" cy="60" r="24" fill="#9333ea"/><ellipse cx="60" cy="60" rx="44" ry="12" fill="none" stroke="#e879f9" stroke-width="4" transform="rotate(-18 60 60)"><animateTransform attributeName="transform" type="rotate" values="-18 60 60;-12 60 60;-18 60 60" dur="2.2s" repeatCount="indefinite"/></ellipse></svg>`
-    ),
-  },
-  {
-    id: 'cosmic-nebula',
-    packId: 'cosmic',
-    packName: 'Cosmic Voyagers',
-    label: 'Pulsar Star',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#140c28" stroke="#c084fc" stroke-width="3"/><g><animateTransform attributeName="transform" type="rotate" from="0 60 60" to="360 60 60" dur="6s" repeatCount="indefinite"/><polygon points="60,16 71,46 102,46 76,65 86,96 60,77 34,96 44,65 18,46 49,46" fill="#d946ef" stroke="#f5d0fe" stroke-width="2"/></g></svg>`
-    ),
-  },
-  {
-    id: 'cyber-shield',
-    packId: 'cyber',
-    packName: 'Cyber Signals',
-    label: 'E2EE Verified Shield',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#0f172a" stroke="#34d399" stroke-width="3"/><path d="M60 22 L90 34 V58 C90 79 76 94 60 100 C44 94 30 79 30 58 V34 Z" fill="#065f46" stroke="#6ee7b7" stroke-width="3"><animate attributeName="opacity" values="0.85;1;0.85" dur="1.5s" repeatCount="indefinite"/></path><path d="M46 60 L56 70 L76 48" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-    ),
-  },
-  {
-    id: 'cyber-heart',
-    packId: 'cyber',
-    packName: 'Cyber Signals',
-    label: 'Neon Heart',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#1e0b28" stroke="#f43f5e" stroke-width="3"/><g><animateTransform attributeName="transform" type="scale" values="1;1.08;1" additive="sum" dur="1s" repeatCount="indefinite"/><path d="M60 92 C60 92 26 70 26 45 C26 32 37 24 48 28 C54 30 58 35 60 40 C62 35 66 30 72 28 C83 24 94 32 94 45 C94 70 60 92 60 92 Z" fill="#f43f5e" stroke="#fda4af" stroke-width="3"/></g></svg>`
-    ),
-  },
-  {
-    id: 'cyber-zap',
-    packId: 'cyber',
-    packName: 'Cyber Signals',
-    label: 'Hyper Zap',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#17102e" stroke="#facc15" stroke-width="3"/><polygon points="66,18 34,66 58,66 52,102 86,52 62,52" fill="#facc15" stroke="#fef08a" stroke-width="2"><animate attributeName="opacity" values="1;0.55;1" dur="0.7s" repeatCount="indefinite"/></polygon></svg>`
-    ),
-  },
-  {
-    id: 'vibes-party',
-    packId: 'vibes',
-    packName: 'Night Vibes',
-    label: 'Supernova Party',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#1b0f2e" stroke="#ec4899" stroke-width="3"/><circle cx="60" cy="60" r="22" fill="#a855f7"><animate attributeName="r" values="18;26;18" dur="1.3s" repeatCount="indefinite"/></circle><circle cx="34" cy="36" r="5" fill="#f472b6"/><circle cx="86" cy="34" r="6" fill="#38bdf8"/><circle cx="32" cy="84" r="6" fill="#facc15"/><circle cx="88" cy="82" r="5" fill="#4ade80"/></svg>`
-    ),
-  },
-  {
-    id: 'vibes-fire',
-    packId: 'vibes',
-    packName: 'Night Vibes',
-    label: 'Plasma Flame',
-    animated: true,
-    svgDataUrl: makeSvgDataUrl(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" fill="#1c0d26" stroke="#f97316" stroke-width="3"/><path d="M60 20 C78 42 90 58 84 78 C80 92 68 100 60 100 C52 100 40 92 36 78 C30 58 42 42 60 20 Z" fill="#f97316"><animate attributeName="opacity" values="0.85;1;0.85" dur="0.9s" repeatCount="indefinite"/></path><path d="M60 46 C70 60 74 70 70 84 C68 92 64 96 60 96 C56 96 52 92 50 84 C46 70 50 60 60 46 Z" fill="#fde047"/></svg>`
-    ),
-  },
-];
-
-export function getStickerById(stickerId: string): StickerDefinition | null {
-  return STICKER_CATALOG.find((s) => s.id === stickerId) || null;
-}
-
-export interface EmojiCatalogItem {
-  emoji: string;
-  name: string;
-  category: 'smileys' | 'hearts' | 'cosmic' | 'objects';
-  keywords: string[];
-}
-
 export const RECENT_EMOJIS_STORAGE_KEY = 'horizonchat_recent_emojis';
-
-export const EMOJI_CATALOG: EmojiCatalogItem[] = [
-  { emoji: '😀', name: 'grinning face', category: 'smileys', keywords: ['smile', 'happy', 'joy'] },
-  { emoji: '😂', name: 'tears of joy', category: 'smileys', keywords: ['laugh', 'lol', 'funny'] },
-  { emoji: '😍', name: 'heart eyes', category: 'smileys', keywords: ['love', 'crush', 'adore'] },
-  { emoji: '😎', name: 'sunglasses cool', category: 'smileys', keywords: ['cool', 'chill', ' shades'] },
-  { emoji: '🥳', name: 'partying face', category: 'smileys', keywords: ['party', 'celebrate', 'birthday'] },
-  { emoji: '🤔', name: 'thinking face', category: 'smileys', keywords: ['think', 'hmm', 'wonder'] },
-  { emoji: '🤯', name: 'exploding head', category: 'smileys', keywords: ['mind blown', 'shock', 'wow'] },
-  { emoji: '👍', name: 'thumbs up', category: 'smileys', keywords: ['like', 'approve', 'yes', 'ok'] },
-  { emoji: '🙌', name: 'raising hands', category: 'smileys', keywords: ['praise', 'hooray', 'celebrate'] },
-  { emoji: '👏', name: 'clapping hands', category: 'smileys', keywords: ['applause', 'bravo', 'clap'] },
-  { emoji: '❤️', name: 'red heart', category: 'hearts', keywords: ['love', 'heart', 'romance'] },
-  { emoji: '💜', name: 'purple heart', category: 'hearts', keywords: ['love', 'purple', 'horizon'] },
-  { emoji: '🔥', name: 'fire flame', category: 'hearts', keywords: ['hot', 'lit', 'burn', 'fire'] },
-  { emoji: '✨', name: 'sparkles', category: 'hearts', keywords: ['magic', 'shine', 'stars'] },
-  { emoji: '⚡', name: 'high voltage zap', category: 'hearts', keywords: ['lightning', 'bolt', 'energy'] },
-  { emoji: '🎉', name: 'party popper', category: 'hearts', keywords: ['celebrate', 'confetti', 'tada'] },
-  { emoji: '💯', name: 'hundred points', category: 'hearts', keywords: ['100', 'perfect', 'score'] },
-  { emoji: '🚀', name: 'rocket launch', category: 'cosmic', keywords: ['space', 'ship', 'launch', 'fast'] },
-  { emoji: '🛸', name: 'flying saucer ufo', category: 'cosmic', keywords: ['alien', 'space', 'ufo'] },
-  { emoji: '🪐', name: 'ringed planet saturn', category: 'cosmic', keywords: ['planet', 'space', 'cosmos'] },
-  { emoji: '🌌', name: 'milky way galaxy', category: 'cosmic', keywords: ['galaxy', 'nebula', 'stars'] },
-  { emoji: '🌙', name: 'crescent moon', category: 'cosmic', keywords: ['night', 'moon', 'sleep'] },
-  { emoji: '🌟', name: 'glowing star', category: 'cosmic', keywords: ['star', 'bright', 'shine'] },
-  { emoji: '👽', name: 'alien monster', category: 'cosmic', keywords: ['et', 'ufo', 'extraterrestrial'] },
-  { emoji: '🔒', name: 'locked padlock', category: 'objects', keywords: ['security', 'e2ee', 'encrypt', 'lock'] },
-  { emoji: '🛡️', name: 'shield', category: 'objects', keywords: ['protect', 'security', 'verify'] },
-  { emoji: '🔑', name: 'key', category: 'objects', keywords: ['crypto', 'secret', 'unlock'] },
-  { emoji: '📡', name: 'satellite antenna', category: 'objects', keywords: ['signal', 'radio', 'broadcast'] },
-  { emoji: '🎧', name: 'headphone', category: 'objects', keywords: ['music', 'audio', 'voice'] },
-  { emoji: '📷', name: 'camera', category: 'objects', keywords: ['photo', 'image', 'picture'] },
-  { emoji: '🏆', name: 'trophy', category: 'objects', keywords: ['win', 'champion', 'award'] },
-];
-
-export interface GifSearchResultItem {
-  id: string;
-  title: string;
-  gifUrl: string;
-  previewUrl: string;
-  tags: string[];
-}
-
-// Valid compact animated/colorful GIF binary data URLs for offline/fallback & instant preview
-const BUILTIN_GIF_LIBRARY: GifSearchResultItem[] = [
-  {
-    id: 'gif-cosmic-warp',
-    title: 'Cosmic Warp Speed',
-    gifUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP///8zMzJmZmWZmZjMzMwAAAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAM2GLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyWw6nwkAOw==',
-    previewUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP///8zMzJmZmWZmZjMzMwAAAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAM2GLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyWw6nwkAOw==',
-    tags: ['cosmic', 'warp', 'space', 'rocket', 'stars', 'trending'],
-  },
-  {
-    id: 'gif-neon-pulse',
-    title: 'Neon Purple Pulse',
-    gifUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP8A/8wA/5kA/2YA/zMA/wAAAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAMyGLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRSAAA7',
-    previewUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP8A/8wA/5kA/2YA/zMA/wAAAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAMyGLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRSAAA7',
-    tags: ['neon', 'purple', 'pulse', 'vibe', 'party', 'trending'],
-  },
-  {
-    id: 'gif-star-celebrate',
-    title: 'Supernova Celebration',
-    gifUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP//AP/MAP+ZAP9mAP8zAP8AAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAM0GLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyUwAADs=',
-    previewUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP//AP/MAP+ZAP9mAP8zAP8AAAAAAAAAACH5BAEAAAEALAAAAAAQABAAAAM0GLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRyyUwAADs=',
-    tags: ['celebrate', 'party', 'star', 'happy', 'yes', 'trending'],
-  },
-  {
-    id: 'gif-cyber-wave',
-    title: 'Cyber Signal Wave',
-    gifUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP///wD//wDM/wCZ/wBm/wAz/wAAAAAAACH5BAEAAAEALAAAAAAQABAAAAMyGLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRSAAA7',
-    previewUrl:
-      'data:image/gif;base64,R0lGODlhEAAQAPIAAP///wD//wDM/wCZ/wBm/wAz/wAAAAAAACH5BAEAAAEALAAAAAAQABAAAAMyGLrc/jDKSau9OOvNu/9gKI5kaZ5oqq5s675wLM90bd94ru987//AoHBILBqPyKRSAAA7',
-    tags: ['wave', 'hello', 'hi', 'cyber', 'signal', 'trending'],
-  },
-];
-
-/**
- * Search GIFs using Tenor API (when VITE_TENOR_API_KEY is configured) or curated library fallback.
- * PRIVACY GUARANTEE: Only the sanitized search query string is sent to the provider.
- * No session token, user identity, room metadata, or encryption keys are ever transmitted.
- */
-export async function searchGifsFromProvider(
-  query: string
-): Promise<GifSearchResultItem[]> {
-  const cleanQuery = query.trim().toLowerCase().slice(0, 48);
-  const tenorKey = (
-    (import.meta as unknown as { env?: Record<string, string> }).env
-      ?.VITE_TENOR_API_KEY || ''
-  ).trim();
-
-  if (tenorKey) {
-    try {
-      const endpoint = cleanQuery
-        ? `https://tenor.googleapis.com/v2/search?q=${encodeURIComponent(
-            cleanQuery
-          )}&key=${encodeURIComponent(tenorKey)}&limit=8&media_filter=gif,tinygif`
-        : `https://tenor.googleapis.com/v2/featured?key=${encodeURIComponent(
-            tenorKey
-          )}&limit=8&media_filter=gif,tinygif`;
-      const res = await fetch(endpoint, {
-        method: 'GET',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          results?: Array<{
-            id: string;
-            content_description?: string;
-            media_formats?: {
-              gif?: { url?: string };
-              tinygif?: { url?: string };
-            };
-          }>;
-        };
-        const items: GifSearchResultItem[] = [];
-        for (const r of data.results || []) {
-          const gifUrl =
-            r.media_formats?.tinygif?.url || r.media_formats?.gif?.url;
-          if (gifUrl && SAFE_GIF_URL_RE.test(gifUrl)) {
-            items.push({
-              id: r.id,
-              title: r.content_description || 'Tenor GIF',
-              gifUrl,
-              previewUrl: gifUrl,
-              tags: [],
-            });
-          }
-        }
-        if (items.length > 0) return items;
-      }
-    } catch {
-      // Fall back to built-in curated GIF library if offline or provider unreachable
-    }
-  }
-
-  if (!cleanQuery) {
-    return BUILTIN_GIF_LIBRARY;
-  }
-
-  const matched = BUILTIN_GIF_LIBRARY.filter(
-    (item) =>
-      item.title.toLowerCase().includes(cleanQuery) ||
-      item.tags.some((t) => t.includes(cleanQuery))
-  );
-  return matched.length > 0 ? matched : BUILTIN_GIF_LIBRARY;
-}
+export const FREQUENT_EMOJIS_STORAGE_KEY = 'horizonchat_frequent_emojis_v1';
+export const SKIN_TONE_STORAGE_KEY = 'horizonchat_emoji_skin_tone_v1';
 
 export function parseDecryptedStickerPayload(decryptedText: string): {
   stickerId: string;
@@ -598,7 +428,7 @@ export function parseDecryptedStickerPayload(decryptedText: string): {
       }
       if (
         typeof parsed.svgDataUrl === 'string' &&
-        SAFE_IMAGE_DATA_URL_RE.test(parsed.svgDataUrl)
+        SAFE_STICKER_DATA_OR_LOCAL_URL_RE.test(parsed.svgDataUrl)
       ) {
         return {
           stickerId: parsed.stickerId.slice(0, 48),

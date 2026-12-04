@@ -24,18 +24,22 @@
 		Permissions-Policy "camera=(), geolocation=(), microphone=(self), payment=(), usb=(), focus-without-user-activation=()"
 		Cross-Origin-Opener-Policy "same-origin"
 		Cross-Origin-Resource-Policy "same-origin"
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://media.tenor.com https://media1.tenor.com https://c.tenor.com; media-src 'self' data: blob:; connect-src 'self' ws: wss: https://tenor.googleapis.com; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://upload.wikimedia.org https://thumb.wikimedia.org https://media.tenor.com https://media1.tenor.com https://c.tenor.com; media-src 'self' data: blob:; connect-src 'self' ws: wss: https://commons.wikimedia.org; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 		-Server
 	}
 
 	# Proxy REST API requests to single-worker Uvicorn backend
 	handle /api/* {
-		reverse_proxy 127.0.0.1:8000
+		reverse_proxy 127.0.0.1:8000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# Proxy WebSocket connections (Sec-WebSocket-Protocol: horizonchat, bearer.<token>)
 	handle /ws/* {
-		reverse_proxy 127.0.0.1:8000
+		reverse_proxy 127.0.0.1:8000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# Serve prebuilt Vite SPA assets and fallback to index.html for client-side routing

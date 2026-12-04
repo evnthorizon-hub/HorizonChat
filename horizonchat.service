@@ -24,6 +24,7 @@ WorkingDirectory=/opt/horizonchat
 # Safe production defaults (overridden by /etc/horizonchat/horizonchat.env if present)
 Environment="HORIZON_ENV=production"
 Environment="HORIZON_ALLOWED_ORIGINS=https://chat.example.test"
+Environment="HORIZON_TRUSTED_PROXIES=127.0.0.1,::1"
 Environment="HORIZON_DB_PATH=/var/lib/horizonchat/horizonchat.db"
 Environment="HORIZON_SESSION_TTL_SECONDS=2592000"
 Environment="HORIZON_E2EE_V2_ENABLED=true"
@@ -40,9 +41,10 @@ ExecStart=/opt/horizonchat/backend/.venv/bin/uvicorn backend.main:app \
     --port 8000 \
     --workers 1 \
     --proxy-headers \
-    --forwarded-allow-ips=127.0.0.1 \
+    --forwarded-allow-ips=127.0.0.1,::1 \
     --no-access-log \
-    --ws-max-size 65536
+    --ws-max-size 131072 \
+    --timeout-graceful-shutdown 10
 
 Restart=on-failure
 RestartSec=3

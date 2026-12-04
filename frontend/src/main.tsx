@@ -3,7 +3,15 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import './index.css';
 
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
+const isCapacitorNative = Boolean(
+  (
+    window as Window & {
+      Capacitor?: { isNativePlatform?: () => boolean };
+    }
+  ).Capacitor?.isNativePlatform?.()
+);
+
+if ('serviceWorker' in navigator && !isCapacitorNative) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });
