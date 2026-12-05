@@ -260,6 +260,14 @@ Release builds require signing credentials configured outside the repository via
 
 HorizonChat ships with a documented template in [`.env.example`](.env.example). Copy it to `.env` (for local development) or `/etc/horizonchat/horizonchat.env` (for production `systemd` deployments) and customize as needed—never commit real `.env` files or secrets.
 
+### Private server access key
+
+For an invite-only deployment, set `HORIZON_SERVER_ACCESS_KEY` in the server's environment file (for example, `/etc/horizonchat/horizonchat.env`) and restart the backend service. The backend reads this value at runtime; it must never be placed in frontend source, a Vite `VITE_*` variable, an APK, a checked-in configuration file, or a GitHub release asset. Keep the production value in a secret manager or a server-only file with restrictive permissions, and use a long, randomly generated value.
+
+When the server requires an access key, a client needs it when creating a new anonymous session or starting a new device link. The client stores the entered value in that browser/app origin's local storage and sends it in the `X-Horizon-Access-Key` request header. Browser and Android app storage are separate; private/incognito browser windows also use separate storage. Existing valid bearer sessions are not invalidated by changing the server access key. The key is not automatically read from a local Windows text file.
+
+The `.env.example` entry is intentionally blank: the feature is optional for deployments that do not need an invite gate. Set a real value only in the private server environment.
+
 | Variable | Scope | Description |
 | :--- | :--- | :--- |
 | `HORIZON_ENV` | Backend | Set to `production` to disable `/docs`, `/redoc`, and `/openapi.json` and enforce strict WebSocket Origin validation. |
