@@ -33,7 +33,16 @@ pnpm-debug.log*
 # Environment & Secrets
 .env
 .env.*
+*.env
+*.env.*
+horizonchat.env*
 !.env.example
+secrets/
+server-access-key*
+*id_rsa*
+*id_ed25519*
+*ed25519*
+*.pub
 *.pem
 *.key
 *.crt

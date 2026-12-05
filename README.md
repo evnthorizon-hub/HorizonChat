@@ -264,7 +264,7 @@ HorizonChat ships with a documented template in [`.env.example`](.env.example). 
 | :--- | :--- | :--- |
 | `HORIZON_ENV` | Backend | Set to `production` to disable `/docs`, `/redoc`, and `/openapi.json` and enforce strict WebSocket Origin validation. |
 | `HORIZON_ALLOWED_ORIGINS` | Backend | Comma-separated allowed CORS & WebSocket origins (include `https://localhost,capacitor://localhost` for Android APK clients; `*` is rejected). |
-| `HORIZON_SERVER_ACCESS_KEY` | Backend | Optional shared invite passphrase required to initialize new sessions or link new devices. |
+| `HORIZON_SERVER_ACCESS_KEY` | Backend | Optional shared server access key read from the server environment to gate new sessions (`POST /api/session`) and device linking (`POST /api/devices/link/init`). |
 | `HORIZON_TRUSTED_HOSTS` | Backend | Optional comma-separated list of allowed `Host` header hostnames. |
 | `HORIZON_TRUSTED_PROXIES` | Backend | Optional comma-separated reverse-proxy IPs/CIDRs (e.g., `127.0.0.1,::1`) trusted for `X-Forwarded-For` / `X-Real-IP`. |
 | `HORIZON_REQUIRE_WS_ORIGIN` | Backend | Enforces `Origin` header presence on WebSocket handshakes (automatically `true` in production). |
@@ -277,6 +277,20 @@ HorizonChat ships with a documented template in [`.env.example`](.env.example). 
 | `HORIZON_VAPID_PUBLIC_KEY` / `_PRIVATE_KEY` / `_SUBJECT` / `_KEYS_PATH` | Backend | Optional VAPID configuration for content-free PWA Web Push alerts. |
 | `VITE_API_BASE_URL` / `VITE_WS_BASE_URL` | Frontend | Optional build-time API and WebSocket origins for split-origin or Capacitor APK builds (leave empty for same-origin web deployments). |
 | `VITE_BACKEND_ORIGIN` | Frontend | Optional local Vite dev/preview proxy target (default `http://127.0.0.1:8000`). |
+
+### Private Server Access Key & Rotation
+
+For private, invite-only deployments, configure `HORIZON_SERVER_ACCESS_KEY` strictly in the server environment file (for example `/etc/horizonchat/horizonchat.env`, permissions `0640`, owned by `root:horizonchat`), which is loaded by [`horizonchat.service`](horizonchat.service):
+
+```dotenv
+HORIZON_SERVER_ACCESS_KEY=CHANGE_ME_PRIVATE_SERVER_ACCESS_KEY
+```
+
+After setting or rotating the key on the server, restart the backend service (`sudo systemctl restart horizonchat`).
+
+- **Server-Side Enforcement:** The backend validates the `X-Horizon-Access-Key` header in constant time (`secrets.compare_digest`) for new session creation (`POST /api/session`) and device-link initialization (`POST /api/devices/link/init`). `GET /api/health` exposes only a boolean `access_key_required` flag and never reveals the key.
+- **No APK Rebuild on Rotation:** Web and Android clients prompt for the access key dynamically at runtime and persist it in local client storage; the key is never embedded into the frontend bundle or Android APK. Existing authenticated Bearer sessions remain valid across key rotation, while new devices or fresh sessions authenticate with the updated key.
+- **Secret Hygiene:** Keep real `.env` files, local key files (such as `%LOCALAPPDATA%\HorizonChat\secrets\server-access-key.txt`), SSH keys, push credentials, and Android release keystores outside the Git repository. Never commit production keys or server configuration files.
 
 ---
 
