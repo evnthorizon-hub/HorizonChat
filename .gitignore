@@ -50,6 +50,13 @@ google-services.json
 *service-account*.json
 *vapid-keys*.json
 
+# Local developer secret files (outside the repository when possible)
+secrets/
+**/secrets/
+server-access-key.txt
+**/server-access-key.txt
+horizonchat-oci-ed25519*
+
 # OS & Editor files
 .DS_Store
 Thumbs.db
