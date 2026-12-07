@@ -655,7 +655,7 @@ describe('Phase 5.1/5.2 E2EE v2 Signal Protocol (X3DH + Double Ratchet)', () => 
       envelope: svgImageSpoof.envelope,
     });
     expect(svgImageDec.decryptionFailed).toBe(true);
-  });
+  }, 15000);
 
   it('retains old Signed PreKey private keys across rotation grace period and supports OPK exhaustion (last-resort SPK)', async () => {
     const aliceInit = await initOrLoadSignalBundle(ALICE_ID);

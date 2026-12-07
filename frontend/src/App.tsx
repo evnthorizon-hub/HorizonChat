@@ -4893,7 +4893,7 @@ export const App: React.FC = () => {
 
   if (loadingInit) {
     return (
-      <div className="flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] p-4 text-zinc-200">
+      <div className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200">
         <div className="flex flex-col items-center gap-3 text-center">
           <div className="h-8 w-8 animate-spin rounded-full border-2 border-violet-500 border-t-transparent" />
           <p className="text-xs font-medium text-zinc-400">
@@ -4908,7 +4908,7 @@ export const App: React.FC = () => {
     return (
       <div
         data-testid="access-key-prompt"
-        className="flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] p-4 text-zinc-200 sm:p-6"
+        className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200"
       >
         <div className="w-full max-w-md rounded-2xl border border-white/[0.08] bg-[#11111b] p-5 shadow-2xl sm:p-6">
           <div className="flex items-center gap-3">
@@ -5012,7 +5012,7 @@ export const App: React.FC = () => {
 
   if (initError || !user) {
     return (
-      <div className="flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] p-4 text-zinc-200 sm:p-6">
+      <div className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200">
         <div className="w-full max-w-md rounded-2xl border border-white/[0.08] bg-[#11111b] p-5 text-center shadow-2xl sm:p-6">
           <h1 className="text-base font-semibold text-white">
             Connection Unavailable
@@ -5053,27 +5053,27 @@ export const App: React.FC = () => {
         }`}
       >
         {/* Brand Header (Home Navigation) */}
-        <div className="safe-top-header flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
+        <header className="safe-top-header flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0d0d16]">
           <button
             type="button"
             onClick={() => navigateToHome()}
             data-testid="nav-home-brand-btn"
             aria-label="Go to HorizonChat home"
             title="Home — All conversations"
-            className="flex items-center gap-2.5 rounded-lg text-left transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500"
+            className="inline-flex min-h-10 min-w-0 items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500"
           >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-600 text-white shadow-sm">
-              <Radio className="h-3.5 w-3.5" aria-hidden="true" />
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-600 text-white shadow-sm shadow-violet-950/50">
+              <Radio className="h-4 w-4" aria-hidden="true" />
             </div>
-            <span className="text-[15px] font-semibold tracking-tight text-white">
+            <span className="truncate text-base font-semibold leading-none tracking-tight text-white">
               Horizon<span className="text-violet-400">Chat</span>
             </span>
           </button>
-        </div>
+        </header>
 
         {/* Anonymous Device Identity Card */}
-        <div className="border-b border-white/[0.06] px-3.5 py-2.5">
-          <div className="flex items-center justify-between gap-2.5 rounded-xl border border-white/[0.07] bg-[#131320] px-3 py-2.5">
+        <div className="safe-inline-pad shrink-0 border-b border-white/[0.06] py-3">
+          <div className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#131320] px-3.5 py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <AvatarBadge
                 avatar={user.avatar}
@@ -5093,7 +5093,7 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => openNavModal('profile')}
               data-testid="edit-profile-btn"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
+              className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
             >
               <Sparkles className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
               Identity
@@ -5102,33 +5102,46 @@ export const App: React.FC = () => {
         </div>
 
         {/* Create / Join Controls */}
-        <div className="space-y-2.5 border-b border-white/[0.06] p-3.5">
-          <form onSubmit={handleCreateRoom} className="flex gap-2">
+        <div className="hc-sidebar-forms safe-inline-pad shrink-0 space-y-2.5 border-b border-white/[0.06] py-3.5">
+          <form
+            onSubmit={handleCreateRoom}
+            className="hc-sidebar-form-row flex w-full min-w-0 gap-2"
+          >
             <input
               type="text"
+              name="room_label"
+              size={1}
               value={newRoomName}
               onChange={(e) => setNewRoomName(e.target.value)}
               maxLength={48}
               placeholder="Room label (optional)…"
               aria-label="New room label"
-              className="min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#09090f] px-3 py-2 text-base text-white placeholder-zinc-500 outline-none transition focus:border-violet-500 sm:text-xs"
+              className="min-h-11 min-w-0 flex-1 text-ellipsis rounded-xl border border-white/[0.08] bg-[#09090f] px-3 py-2 text-base text-white placeholder:text-[13px] placeholder:text-zinc-500 outline-none transition focus:border-violet-500 md:min-h-9.5 md:py-1.5 md:text-xs md:placeholder:text-xs"
             />
             <button
               type="submit"
               disabled={creatingRoom}
               data-testid="create-room-btn"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm shadow-violet-950/40 transition hover:bg-violet-500 disabled:opacity-50 md:min-h-9.5 md:px-3 md:py-1.5"
             >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-              New Room
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>New Room</span>
             </button>
           </form>
 
-          <form onSubmit={handleJoinRoom} className="flex min-w-0 gap-2">
-            <div className="relative min-w-0 flex-1">
-              <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <form
+            onSubmit={handleJoinRoom}
+            className="hc-sidebar-form-row flex w-full min-w-0 gap-2"
+          >
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <KeyRound
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-zinc-500"
+              />
               <input
                 type="text"
+                name="invite_code"
+                size={1}
                 value={joinCodeInput}
                 onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                 maxLength={16}
@@ -5139,14 +5152,14 @@ export const App: React.FC = () => {
                 placeholder="Invite code (XXXX-XXXX-XX)"
                 aria-label="Invite code"
                 data-testid="join-code-input"
-                className="w-full min-w-0 rounded-xl border border-white/[0.08] bg-[#09090f] py-2 pl-8 pr-2.5 font-mono text-base uppercase tracking-wider text-white placeholder-zinc-500 outline-none transition focus:border-violet-500 sm:text-xs"
+                className="min-h-11 w-full min-w-0 text-ellipsis rounded-xl border border-white/[0.08] bg-[#09090f] py-2 pl-8.5 pr-3 font-mono text-base tracking-normal text-white [&:not(:placeholder-shown)]:uppercase placeholder:font-sans placeholder:text-[13px] placeholder:tracking-normal placeholder:text-zinc-500 outline-none transition focus:border-violet-500 md:min-h-9.5 md:py-1.5 md:text-xs md:placeholder:text-xs"
               />
             </div>
             <button
               type="submit"
               disabled={joiningRoom || !joinCodeInput.trim()}
               data-testid="join-room-btn"
-              className="inline-flex shrink-0 items-center rounded-xl border border-white/[0.09] bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40"
+              className="inline-flex min-h-11 min-w-[4.5rem] shrink-0 items-center justify-center whitespace-nowrap rounded-xl border border-white/[0.09] bg-white/[0.05] px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/[0.1] hover:text-white disabled:opacity-40 md:min-h-9.5 md:min-w-[4rem] md:py-1.5"
             >
               Join
             </button>
@@ -5191,25 +5204,25 @@ export const App: React.FC = () => {
         </div>
 
         {/* Rooms List */}
-        <div className="flex-1 overflow-y-auto p-3">
-          <div className="mb-2 flex items-center justify-between px-1.5">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+        <div className="safe-channels-scroll flex-1 overflow-y-auto pt-3.5">
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
               Channels ({rooms.length})
             </span>
           </div>
 
           {rooms.length === 0 ? (
-            <div className="mt-6 rounded-xl border border-dashed border-white/[0.08] bg-[#11111c]/50 p-6 text-center">
-              <Users className="mx-auto h-6 w-6 text-zinc-500" />
-              <p className="mt-2 text-xs font-medium text-zinc-300">
+            <div className="rounded-xl border border-dashed border-white/[0.08] bg-[#11111c]/50 px-5 py-6 text-center">
+              <Users className="mx-auto h-6 w-6 text-zinc-500" aria-hidden="true" />
+              <p className="mt-2.5 text-xs font-medium text-zinc-200">
                 No active channels
               </p>
-              <p className="mt-1 text-[11px] text-zinc-500">
+              <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
                 Create a private 1-to-1 room or enter an invite code above.
               </p>
             </div>
           ) : (
-            <ul className="space-y-1" aria-label="Private channels">
+            <ul className="space-y-1.5" aria-label="Private channels">
               {rooms.map((room) => {
                 const isSelected = room.id === activeRoomId;
                 const roomPeer = room.peer;
@@ -5321,7 +5334,7 @@ export const App: React.FC = () => {
         ) : (
           <>
             {/* Active Room Header */}
-            <header className="safe-top-header flex w-full min-w-0 max-w-full flex-nowrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0d0d16]/95 px-3 py-2.5 backdrop-blur-md sm:px-5">
+            <header className="safe-top-header safe-top-header-chat flex w-full min-w-0 max-w-full shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0d0d16]/95 backdrop-blur-md">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <button
                   type="button"
@@ -5524,7 +5537,7 @@ export const App: React.FC = () => {
 
             {/* Mobile-only compact feedback/error bar when sidebar is hidden */}
             {(actionFeedback || actionError) && (
-              <div className="w-full min-w-0 border-b border-white/[0.06] bg-[#0e0e18] px-3.5 py-2 md:hidden">
+              <div className="safe-chat-banner w-full min-w-0 border-b border-white/[0.06] bg-[#0e0e18] md:hidden">
                 {actionError && (
                   <div
                     role="alert"
@@ -5566,7 +5579,7 @@ export const App: React.FC = () => {
               role="log"
               aria-live="polite"
               aria-label="Conversation messages"
-              className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-4 sm:px-6"
+              className="safe-chat-messages min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
             >
               {/* Warning Banner if Peer's Public Key Changed */}
               {isKeyChanged && peerTrust && (
@@ -6113,7 +6126,7 @@ export const App: React.FC = () => {
             </div>
 
             {/* Message Composer & Phase 3 Media Pickers */}
-            <footer className="safe-bottom-bar relative w-full min-w-0 max-w-full border-t border-white/[0.07] bg-[#0d0d16] py-2 sm:px-5 sm:py-3">
+            <footer className="safe-bottom-bar relative w-full min-w-0 max-w-full shrink-0 border-t border-white/[0.07] bg-[#0d0d16]">
               {/* Unified Gboard-Style Emoji, GIF & Sticker Picker */}
               {composerPopover && (
                 <ComposerMediaPicker

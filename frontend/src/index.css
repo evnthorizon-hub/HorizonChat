@@ -9,6 +9,10 @@
     --bg-elevated: #151522;
     --border-subtle: rgba(255, 255, 255, 0.07);
     --target-size: 24px;
+    --hc-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+    --hc-safe-right: var(--safe-area-inset-right, env(safe-area-inset-right, 0px));
+    --hc-safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+    --hc-safe-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
   }
 
   @media (pointer: coarse) {
@@ -24,7 +28,8 @@
   html {
     inline-size: 100%;
     max-inline-size: 100%;
-    scroll-padding-bottom: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+    scroll-padding-top: calc(3.75rem + var(--hc-safe-top));
+    scroll-padding-bottom: calc(3.5rem + var(--hc-safe-bottom));
   }
 
   body {
@@ -69,29 +74,152 @@
 }
 
 @layer components {
-  .safe-top-header {
-    padding-top: max(0.625rem, env(safe-area-inset-top, 0px));
-    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
-    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
-  }
-
-  .safe-bottom-bar {
-    padding-bottom: max(0.625rem, env(safe-area-inset-bottom, 0px));
-    padding-left: max(0.5rem, env(safe-area-inset-left, 0px));
-    padding-right: max(0.5rem, env(safe-area-inset-right, 0px));
-  }
-
-  @media (min-width: 380px) {
-    .safe-bottom-bar {
-      padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
-      padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
-    }
-  }
-
   .header-icon-btn,
   .composer-icon-btn {
     min-block-size: var(--target-size);
     min-inline-size: var(--target-size);
+  }
+}
+
+/* Safe-area-aware structural regions (unlayered so Tailwind padding shorthands never override system-bar clearance) */
+.safe-top-header {
+  min-block-size: calc(var(--hc-safe-top) + 3.75rem);
+  padding-block-start: calc(var(--hc-safe-top) + 0.625rem);
+  padding-block-end: 0.625rem;
+  padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+.safe-top-header-chat {
+  padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+@media (min-width: 640px) {
+  .safe-top-header-chat {
+    padding-inline-start: max(1.25rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1.25rem, calc(var(--hc-safe-right) + 1rem));
+  }
+}
+
+.safe-inline-pad {
+  padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+.safe-channels-scroll {
+  padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 0.75rem));
+  padding-block-end: calc(var(--hc-safe-bottom) + 1rem);
+  overscroll-behavior: contain;
+}
+
+.safe-chat-banner {
+  padding-block: 0.5rem;
+  padding-inline-start: max(0.875rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(0.875rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+.safe-chat-messages {
+  padding-block: 1rem;
+  padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+@media (min-width: 640px) {
+  .safe-chat-messages {
+    padding-inline-start: max(1.5rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1.5rem, calc(var(--hc-safe-right) + 1rem));
+  }
+}
+
+.safe-bottom-bar {
+  padding-block-start: 0.5rem;
+  padding-block-end: calc(var(--hc-safe-bottom) + 0.5rem);
+  padding-inline-start: max(0.5rem, calc(var(--hc-safe-left) + 0.5rem));
+  padding-inline-end: max(0.5rem, calc(var(--hc-safe-right) + 0.5rem));
+}
+
+@media (min-width: 380px) {
+  .safe-bottom-bar {
+    padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
+    padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+  }
+}
+
+@media (min-width: 640px) {
+  .safe-bottom-bar {
+    padding-block-start: 0.75rem;
+    padding-block-end: calc(var(--hc-safe-bottom) + 0.75rem);
+    padding-inline-start: max(1.25rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1.25rem, calc(var(--hc-safe-right) + 1rem));
+  }
+}
+
+@media (min-width: 768px) {
+  aside .safe-top-header,
+  aside .safe-inline-pad,
+  aside .safe-channels-scroll {
+    padding-inline-end: 1rem;
+  }
+
+  main .safe-top-header-chat,
+  main .safe-bottom-bar {
+    padding-inline-start: 1.25rem;
+  }
+
+  main .safe-chat-messages {
+    padding-inline-start: 1.5rem;
+  }
+}
+
+.safe-viewport-pad {
+  padding-block-start: calc(var(--hc-safe-top) + 1rem);
+  padding-block-end: calc(var(--hc-safe-bottom) + 1rem);
+  padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 1rem));
+  padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 1rem));
+}
+
+@media (min-width: 640px) {
+  .safe-viewport-pad {
+    padding-block-start: calc(var(--hc-safe-top) + 1.5rem);
+    padding-block-end: calc(var(--hc-safe-bottom) + 1.5rem);
+    padding-inline-start: max(1.5rem, calc(var(--hc-safe-left) + 1.5rem));
+    padding-inline-end: max(1.5rem, calc(var(--hc-safe-right) + 1.5rem));
+  }
+}
+
+/* Container-aware sidebar create/join form rows */
+.hc-sidebar-forms {
+  container: sidebar-forms / inline-size;
+}
+
+.hc-sidebar-form-row {
+  align-items: center;
+  align-items: safe center;
+}
+
+@media (pointer: coarse) {
+  .hc-sidebar-form-row :where(input, button) {
+    min-block-size: 2.75rem;
+  }
+
+  .hc-sidebar-form-row input {
+    font-size: 1rem;
+  }
+}
+
+@container sidebar-forms (inline-size < 16rem) {
+  .hc-sidebar-form-row {
+    flex-wrap: wrap;
+  }
+
+  .hc-sidebar-form-row > * {
+    flex-basis: 100%;
+  }
+
+  .hc-sidebar-form-row > button {
+    inline-size: 100%;
   }
 }
 
@@ -114,7 +242,7 @@
 @supports not (position-area: block-end) {
   [popover].header-overflow-popover {
     position: fixed;
-    inset: calc(3.5rem + env(safe-area-inset-top, 0px)) 0.75rem auto auto;
+    inset: calc(3.75rem + var(--hc-safe-top)) max(0.75rem, var(--hc-safe-right)) auto auto;
     margin: 0;
   }
 }
@@ -131,8 +259,8 @@
 @supports not (position-area: block-start) {
   [popover].composer-attachment-popover {
     position: fixed;
-    inset: auto auto calc(4.25rem + env(safe-area-inset-bottom, 0px))
-      max(0.75rem, env(safe-area-inset-left, 0px));
+    inset: auto auto calc(4.25rem + var(--hc-safe-bottom))
+      max(0.75rem, var(--hc-safe-left));
     margin: 0;
   }
 }
@@ -165,7 +293,7 @@
 [popover].composer-attachment-popover,
 [popover].message-context-popover {
   max-inline-size: calc(100dvw - 1.5rem);
-  max-block-size: calc(100dvh - 2rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-block-size: calc(100dvh - 2rem - var(--hc-safe-top) - var(--hc-safe-bottom));
   overflow-y: auto;
 }
 
@@ -175,7 +303,7 @@ dialog:modal {
   max-inline-size: calc(100dvw - 1.5rem);
   max-block-size: min(
     90dvh,
-    calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))
+    calc(100dvh - 1.5rem - var(--hc-safe-top) - var(--hc-safe-bottom))
   );
   overflow-y: auto;
   overflow-x: hidden;

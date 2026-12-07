@@ -8,7 +8,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.core.view.ViewCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
     public static final String MESSAGES_CHANNEL_ID = "horizonchat_messages";
@@ -31,6 +33,16 @@ public class MainActivity extends BridgeActivity {
                 isDebuggable
                     ? WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     : WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            );
+            this.bridge.addWebViewListener(
+                new WebViewListener() {
+                    @Override
+                    public void onPageLoaded(WebView loadedWebView) {
+                        if (getWindow() != null) {
+                            ViewCompat.requestApplyInsets(getWindow().getDecorView());
+                        }
+                    }
+                }
             );
         }
     }

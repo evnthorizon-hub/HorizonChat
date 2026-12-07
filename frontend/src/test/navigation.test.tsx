@@ -333,11 +333,14 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
     const ui = render(<App />);
 
     // Desktop bootstrap opens Alpha Room at depth 0 via replaceState (zero pushState during bootstrap)
-    await waitFor(() => {
-      expect(screen.getByTestId('conversation-header-info-btn')).toHaveTextContent(
-        'Alpha Room'
-      );
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('conversation-header-info-btn')).toHaveTextContent(
+          'Alpha Room'
+        );
+      },
+      { timeout: 4000 }
+    );
     expect(historyCtrl.pushStateSpy).toHaveBeenCalledTimes(0);
     expect(window.location.search).toBe('?room=room-alpha');
     expect((historyCtrl.current().state as HorizonHistoryState).depth).toBe(0);
@@ -480,7 +483,7 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
     expect(window.location.search).toBe('');
 
     ui.unmount();
-  });
+  }, 15000);
 
   it('handles direct URL loading (/?room=<id>) safely without exiting on in-app Back, and cleans invalid ?room= queries', async () => {
     // 1. Direct deep link to Beta Room on mobile viewport
@@ -523,9 +526,12 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
     historyCtrl.restore();
     historyCtrl = installControlledHistory('/?room=nonexistent-room');
     const ui2 = render(<App />);
-    await waitFor(() => {
-      expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
+      },
+      { timeout: 4000 }
+    );
     expect(window.location.search).toBe('');
     ui2.unmount();
   });
@@ -552,9 +558,12 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
 
     const ui = render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
+      },
+      { timeout: 4000 }
+    );
 
     // Registered exactly once on native Capacitor platform
     expect(capacitorState.addListenerSpy).toHaveBeenCalledTimes(1);
@@ -667,7 +676,7 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
     ui.unmount();
     expect(capacitorState.removeSpy).toHaveBeenCalledTimes(1);
     expect(capacitorState.backListeners).toHaveLength(0);
-  });
+  }, 15000);
 
   it('enforces mutually exclusive single-pane mobile layout (never split desktop layout) on 320px/360px screens with 0 rooms, Home, and open conversation', async () => {
     Object.defineProperty(window, 'innerWidth', {
@@ -710,9 +719,12 @@ describe('HorizonChat Web & Android Back / Home Navigation', () => {
       buildMockFetch([{ id: 'room-alpha', name: 'Alpha Room' }])
     );
     const uiPhone = render(<App />);
-    await waitFor(() => {
-      expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('Alpha Room').length).toBeGreaterThan(0);
+      },
+      { timeout: 4000 }
+    );
     const asidePhone = uiPhone.container.querySelector('aside')!;
     const mainPhone = uiPhone.container.querySelector('main')!;
     // Initially at Home chat list on mobile

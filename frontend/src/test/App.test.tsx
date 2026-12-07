@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React, { act } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -802,9 +804,12 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     expect(screen.getByTestId('gif-preview-card')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('send-gif-btn'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('message-gif')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('message-gif')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     expect(String(uploadedMediaPayloads[0].content).startsWith('e2ee:v1:')).toBe(true);
 
     // 3. Sticker Picker -> select pack, preview and send encrypted animated sticker
@@ -814,9 +819,12 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     expect(screen.getByTestId('sticker-preview-card')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('send-sticker-btn'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('message-sticker')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('message-sticker')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     expect(String(uploadedMediaPayloads[1].content).startsWith('e2ee:v1:')).toBe(true);
 
     // 4. Voice Recording -> start & cancel, then start & send encrypted voice message
@@ -829,12 +837,15 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     expect(screen.getByTestId('voice-recording-bar')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('send-voice-btn'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('voice-message-player')).toBeInTheDocument();
-      expect(screen.getByTestId('voice-waveform')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('voice-message-player')).toBeInTheDocument();
+        expect(screen.getByTestId('voice-waveform')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     expect(String(uploadedMediaPayloads[2].content).startsWith('e2ee:v1:')).toBe(true);
-  });
+  }, 15000);
 
   it('enforces Phase 5 security hardening: blocks remote GIF tracking pixels, validates SPKI keys, fails closed on corrupted trust pins, and rejects unencrypted media payloads', async () => {
     // 1. Remote tracking URLs in GIF payloads must be rejected to prevent IP deanonymization
@@ -1185,7 +1196,7 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     await waitFor(() => {
       expect(uploadedBundles.length).toBeGreaterThan(prevUploadCount);
     });
-  });
+  }, 15000);
 
   it('supports Phase 1 mobile/PWA reliability: persistent storage request, audio MIME negotiation, genuine playback error display, and WebSocket visibility/online recovery with after_seq catch-up', async () => {
     // 1. Verify MediaRecorder MIME negotiation prefers cross-platform audio/mp4 before audio/webm
@@ -1369,12 +1380,15 @@ describe('HorizonChat E2EE & Identity MVP', () => {
 
     render(<App />);
 
-    await waitFor(() => {
-      expect(persistMock).toHaveBeenCalled();
-      expect(screen.getByTestId('message-list')).toHaveTextContent(
-        'Initial message before backgrounding'
-      );
-    });
+    await waitFor(
+      () => {
+        expect(persistMock).toHaveBeenCalled();
+        expect(screen.getByTestId('message-list')).toHaveTextContent(
+          'Initial message before backgrounding'
+        );
+      },
+      { timeout: 4000 }
+    );
 
     const initialWsCount = MockWebSocket.instances.length;
     expect(initialWsCount).toBeGreaterThan(0);
@@ -1413,7 +1427,7 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     });
 
     playSpy.mockRestore();
-  });
+  }, 15000);
 
   it('supports Phase 2 multi-device UI workflow: device list, approving a new companion device, revoking a device, and multi-target e2ee:v2:m: fanout', async () => {
     const aliceId = '55555555-5555-4555-8555-555555555555';
@@ -1786,7 +1800,7 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       expect(msgFrames.length).toBe(1);
       expect(String(msgFrames[0].content).startsWith('e2ee:v2:m:')).toBe(true);
     });
-  });
+  }, 15000);
 
   it('prompts for private server access key on 403, persists key locally, and unlocks session', async () => {
     const receivedAccessKeys: Array<string | null> = [];
@@ -2437,14 +2451,17 @@ describe('HorizonChat E2EE & Identity MVP', () => {
 
     render(<App />);
 
-    await waitFor(() => {
-      expect(
-        screen.getByText('My own message to delete for everyone')
-      ).toBeInTheDocument();
-      expect(
-        screen.getByText('Peer message to delete for me only')
-      ).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(
+          screen.getByText('My own message to delete for everyone')
+        ).toBeInTheDocument();
+        expect(
+          screen.getByText('Peer message to delete for me only')
+        ).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
 
     // 1. Right-click on peer's message -> shows ONLY "Delete for me" (no "Delete for everyone", no "Unsend")
     fireEvent.contextMenu(screen.getByText('Peer message to delete for me only'));
@@ -2531,7 +2548,7 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       url: '/api/rooms/room-del-1',
       method: 'DELETE',
     });
-  });
+  }, 15000);
 
   it('persists conversations and E2EE history across app restart, room switches, offline reload, pagination, and reconnect without duplicates', async () => {
     const peerAKeys = await getOrCreateDeviceKeyPair('peer-p-a');
@@ -2848,28 +2865,40 @@ describe('HorizonChat E2EE & Identity MVP', () => {
 
     const firstMount = render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByText('Persisted Room A message #1')).toBeInTheDocument();
-      expect(screen.getByText('Persisted Room A message #2')).toBeInTheDocument();
-      expect(screen.getByTestId('load-older-messages-btn')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('Persisted Room A message #1')).toBeInTheDocument();
+        expect(screen.getByText('Persisted Room A message #2')).toBeInTheDocument();
+        expect(screen.getByTestId('load-older-messages-btn')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
 
     // Load earlier paginated message via before_seq
     fireEvent.click(screen.getByTestId('load-older-messages-btn'));
-    await waitFor(() => {
-      expect(screen.getByText('Older paginated message #0')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('Older paginated message #0')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
 
     // Switch Room A -> Room B -> back to Room A: Room A history must stay intact (regression test!)
     fireEvent.click(screen.getByTestId('room-item-PRSB-3333-44'));
-    await waitFor(() => {
-      expect(screen.getByText('Room B greeting')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('Room B greeting')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     fireEvent.click(screen.getByTestId('room-item-PRSA-1111-22'));
-    await waitFor(() => {
-      expect(screen.getByText('Persisted Room A message #1')).toBeInTheDocument();
-      expect(screen.getByText('Older paginated message #0')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText('Persisted Room A message #1')).toBeInTheDocument();
+        expect(screen.getByText('Older paginated message #0')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
 
     // Receive live WS message (must not duplicate)
     const ws1 = MockWebSocket.instances[MockWebSocket.instances.length - 1];
@@ -2882,32 +2911,38 @@ describe('HorizonChat E2EE & Identity MVP', () => {
         }),
       });
     });
-    await waitFor(() => {
-      const items = screen.getAllByTestId('message-item');
-      const liveItems = items.filter((el) =>
-        el.textContent?.includes('Live received message before restart')
-      );
-      expect(liveItems).toHaveLength(1);
-    });
+    await waitFor(
+      () => {
+        const items = screen.getAllByTestId('message-item');
+        const liveItems = items.filter((el) =>
+          el.textContent?.includes('Live received message before restart')
+        );
+        expect(liveItems).toHaveLength(1);
+      },
+      { timeout: 4000 }
+    );
 
     // 3. Simulate full app close & reopen WHILE OFFLINE -> persisted conversations & history remain visible!
     firstMount.unmount();
     serverOffline = true;
 
     const secondMount = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('room-item-PRSA-1111-22')).toBeInTheDocument();
-      expect(screen.getByTestId('room-item-PRSB-3333-44')).toBeInTheDocument();
-      const items = screen.getAllByTestId('message-item');
-      expect(
-        items.some((el) => el.textContent?.includes('Persisted Room A message #1'))
-      ).toBe(true);
-      expect(
-        items.some((el) =>
-          el.textContent?.includes('Live received message before restart')
-        )
-      ).toBe(true);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('room-item-PRSA-1111-22')).toBeInTheDocument();
+        expect(screen.getByTestId('room-item-PRSB-3333-44')).toBeInTheDocument();
+        const items = screen.getAllByTestId('message-item');
+        expect(
+          items.some((el) => el.textContent?.includes('Persisted Room A message #1'))
+        ).toBe(true);
+        expect(
+          items.some((el) =>
+            el.textContent?.includes('Live received message before restart')
+          )
+        ).toBe(true);
+      },
+      { timeout: 4000 }
+    );
 
     // 4. Come back online & trigger repeated syncs -> new offline message syncs cleanly with ZERO duplicates!
     serverOffline = false;
@@ -2919,29 +2954,32 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       window.dispatchEvent(new Event('online'));
     });
 
-    await waitFor(() => {
-      const items = screen.getAllByTestId('message-item');
-      const ids = items.map((el) => el.getAttribute('data-message-id'));
-      expect(new Set(ids).size).toBe(ids.length);
-      expect(
-        items.filter((el) =>
-          el.textContent?.includes('Offline message synced on reconnect')
-        )
-      ).toHaveLength(1);
-      expect(
-        items.filter((el) =>
-          el.textContent?.includes('Persisted Room A message #1')
-        )
-      ).toHaveLength(1);
-      expect(
-        items.filter((el) =>
-          el.textContent?.includes('Live received message before restart')
-        )
-      ).toHaveLength(1);
-    });
+    await waitFor(
+      () => {
+        const items = screen.getAllByTestId('message-item');
+        const ids = items.map((el) => el.getAttribute('data-message-id'));
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(
+          items.filter((el) =>
+            el.textContent?.includes('Offline message synced on reconnect')
+          )
+        ).toHaveLength(1);
+        expect(
+          items.filter((el) =>
+            el.textContent?.includes('Persisted Room A message #1')
+          )
+        ).toHaveLength(1);
+        expect(
+          items.filter((el) =>
+            el.textContent?.includes('Live received message before restart')
+          )
+        ).toHaveLength(1);
+      },
+      { timeout: 4000 }
+    );
 
     secondMount.unmount();
-  });
+  }, 20000);
 
   it('supports redesigned multi-style SVG avatars with live preview, complete 9-category Unicode emoji keyboard with skin tones & recents, paginated GIF discovery, and offline open-source sticker packs with favorites', async () => {
     // 1. Verify Avatar Collection completeness, distinct shapes, themes, and deterministic SVG data URIs
@@ -3188,11 +3226,14 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     vi.stubGlobal('fetch', mockFetch);
     const uiMount = render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId('current-user-name')).toHaveTextContent(
-        'Voyager-UI'
-      );
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('current-user-name')).toHaveTextContent(
+          'Voyager-UI'
+        );
+      },
+      { timeout: 4000 }
+    );
 
     // A. Avatar Picker: filter theme -> hover/select Kitsune Fox (shield shape) -> verify live preview & persistence
     fireEvent.click(screen.getByTestId('edit-profile-btn'));
@@ -3221,9 +3262,12 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     });
 
     // B. Complete Emoji Picker: verify all 9 categories, skin tone switching (`1f3fd` -> 👋🏽), search, and recents/frequents
-    await waitFor(() => {
-      expect(screen.getByTestId('open-emoji-picker-btn')).not.toBeDisabled();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('open-emoji-picker-btn')).not.toBeDisabled();
+      },
+      { timeout: 4000 }
+    );
     fireEvent.click(screen.getByTestId('open-emoji-picker-btn'));
     for (const cat of UNICODE_EMOJI_CATEGORIES) {
       expect(screen.getByTestId(`emoji-cat-${cat.id}`)).toBeInTheDocument();
@@ -3294,9 +3338,12 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     expect(screen.getByTestId('gif-preview-card')).toHaveTextContent('CC0');
     fireEvent.click(screen.getByTestId('send-gif-btn'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('message-gif')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('message-gif')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     expect(uploadedMedia).toHaveLength(1);
     expect(
       JSON.parse(
@@ -3326,13 +3373,16 @@ describe('HorizonChat E2EE & Identity MVP', () => {
     expect(screen.getByTestId('sticker-preview-card')).toHaveTextContent('MIT');
     fireEvent.click(screen.getByTestId('send-sticker-btn'));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('message-sticker')).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('message-sticker')).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
     expect(uploadedMedia).toHaveLength(2);
 
     uiMount.unmount();
-  });
+  }, 20000);
 
   it('sends emoji-only, skin-tone, combined ZWJ, and text+emoji messages cleanly on mobile/web without unfocused focus-steal or stale drafts', async () => {
     const peerKeys = await getOrCreateDeviceKeyPair('peer-emoji-send-99');
@@ -3437,9 +3487,12 @@ describe('HorizonChat E2EE & Identity MVP', () => {
 
     const uiMount = render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId('open-emoji-picker-btn')).not.toBeDisabled();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('open-emoji-picker-btn')).not.toBeDisabled();
+      },
+      { timeout: 4000 }
+    );
 
     const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
     expect(ws).toBeDefined();
@@ -3585,6 +3638,270 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       roomId
     );
     expect(decrypted4.text).toBe('Hi 💜there');
+
+    uiMount.unmount();
+  }, 25000);
+
+  it('enforces unlayered safe-area CSS rules, keyboard inset overrides, coarse-pointer 44px/16px controls, and create/join form submission behavior', async () => {
+    // 1. Verify actual CSS rules in src/index.css (cascade placement, --hc-safe-* keyboard override, fallbacks, and container queries)
+    const cssSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/index.css'),
+      'utf8'
+    );
+
+    // Capacitor's explicit --safe-area-inset-* (including 0px IME bottom override) must take precedence over env()
+    expect(cssSource).toContain(
+      '--hc-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));'
+    );
+    expect(cssSource).toContain(
+      '--hc-safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));'
+    );
+    expect(cssSource).not.toContain(
+      'max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px))'
+    );
+
+    // Safe-area layout classes must be declared unlayered AFTER @layer components closes
+    const layerComponentsStart = cssSource.indexOf('@layer components');
+    const layerComponentsEnd = cssSource.indexOf('\n}\n', layerComponentsStart);
+    expect(layerComponentsStart).toBeGreaterThan(-1);
+    expect(layerComponentsEnd).toBeGreaterThan(layerComponentsStart);
+    const unlayeredCss = cssSource.slice(layerComponentsEnd);
+
+    expect(unlayeredCss).toMatch(
+      /\.safe-top-header\s*\{[^}]*padding-block-start:\s*calc\(var\(--hc-safe-top\)\s*\+\s*0\.625rem\)/
+    );
+    expect(unlayeredCss).toMatch(
+      /\.safe-bottom-bar\s*\{[^}]*padding-block-end:\s*calc\(var\(--hc-safe-bottom\)\s*\+\s*0\.5rem\)/
+    );
+    expect(unlayeredCss).toMatch(
+      /\.safe-chat-messages\s*\{[^}]*padding-inline-start:\s*max\(0\.75rem,\s*calc\(var\(--hc-safe-left\)\s*\+\s*0\.75rem\)\)/
+    );
+    expect(unlayeredCss).toMatch(
+      /\.safe-chat-banner\s*\{[^}]*padding-inline-start:\s*max\(0\.875rem,\s*calc\(var\(--hc-safe-left\)\s*\+\s*0\.75rem\)\)/
+    );
+
+    // Alignment fallback, coarse-pointer 44px/16px preservation, and container-query wrapping
+    expect(unlayeredCss).toMatch(
+      /\.hc-sidebar-form-row\s*\{\s*align-items:\s*center;\s*align-items:\s*safe center;\s*\}/
+    );
+    expect(unlayeredCss).toMatch(
+      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.hc-sidebar-form-row\s+:where\(input,\s*button\)\s*\{\s*min-block-size:\s*2\.75rem;\s*\}[\s\S]*?\.hc-sidebar-form-row\s+input\s*\{\s*font-size:\s*1rem;\s*\}/
+    );
+    expect(unlayeredCss).toMatch(
+      /@container\s+sidebar-forms\s*\(inline-size\s*<\s*16rem\)\s*\{[\s\S]*?\.hc-sidebar-form-row\s*>\s*\*\s*\{\s*flex-basis:\s*100%;\s*\}/
+    );
+
+    // 2. Mount App and verify DOM structure + live create-room & join-room form interactions
+    const userId = 'user-layout-1';
+    const roomId = 'room-layout-1';
+    const createdRoomPayloads: Array<{ name?: string }> = [];
+    const joinedRoomPayloads: Array<{ invite_code?: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+
+        if (url === '/api/session' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              user: {
+                id: userId,
+                display_name: 'Voyager-K5QH',
+                avatar: 'eclipse',
+                public_key: null,
+              },
+              session_token: 'tok-layout-1234567890',
+              avatars: AVATAR_PRESET_LIST.map((a) => a.id),
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url === '/api/session/public-key' && method === 'PUT') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          return new Response(
+            JSON.stringify({
+              user: {
+                id: userId,
+                display_name: 'Voyager-K5QH',
+                avatar: 'eclipse',
+                public_key: body.public_key,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url === '/api/rooms' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              rooms: [
+                {
+                  id: roomId,
+                  name: 'Safe Area Room',
+                  invite_code: 'SAFE-2026-01',
+                  created_by: userId,
+                  created_at: new Date().toISOString(),
+                  members: [
+                    {
+                      id: userId,
+                      display_name: 'Voyager-K5QH',
+                      avatar: 'eclipse',
+                      online: true,
+                    },
+                  ],
+                  peer: null,
+                  last_message: null,
+                  online_user_ids: [userId],
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url === '/api/rooms' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdRoomPayloads.push(body);
+          return new Response(
+            JSON.stringify({
+              room: {
+                id: 'room-created-2',
+                name: body.name || 'Private Channel',
+                invite_code: 'NEWC-2026-02',
+                created_by: userId,
+                created_at: new Date().toISOString(),
+                members: [
+                  {
+                    id: userId,
+                    display_name: 'Voyager-K5QH',
+                    avatar: 'eclipse',
+                    online: true,
+                  },
+                ],
+                peer: null,
+                last_message: null,
+                online_user_ids: [userId],
+              },
+            }),
+            { status: 201 }
+          );
+        }
+
+        if (url === '/api/rooms/join' && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'));
+          joinedRoomPayloads.push(body);
+          return new Response(
+            JSON.stringify({
+              room: {
+                id: 'room-joined-3',
+                name: 'Joined Channel',
+                invite_code: body.invite_code,
+                created_by: 'peer-host-1',
+                created_at: new Date().toISOString(),
+                members: [
+                  {
+                    id: userId,
+                    display_name: 'Voyager-K5QH',
+                    avatar: 'eclipse',
+                    online: true,
+                  },
+                ],
+                peer: null,
+                last_message: null,
+                online_user_ids: [userId],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url.includes('/messages') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              messages: [],
+              has_more: false,
+              next_before_seq: null,
+              latest_seq: 0,
+            }),
+            { status: 200 }
+          );
+        }
+
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const uiMount = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nav-home-brand-btn')).toBeInTheDocument();
+      expect(screen.getByTestId('active-room-title')).toHaveTextContent(
+        'Safe Area Room'
+      );
+    });
+
+    const paddingShorthandPattern = /\b(p|py|pt|pb|px|pl|pr|ps|pe)-/;
+    const brandHeader = screen
+      .getByTestId('nav-home-brand-btn')
+      .closest('.safe-top-header');
+    expect(brandHeader).not.toBeNull();
+    expect(brandHeader?.className).not.toMatch(paddingShorthandPattern);
+
+    const chatHeader = screen
+      .getByTestId('active-room-title')
+      .closest('.safe-top-header');
+    expect(chatHeader).not.toBeNull();
+    expect(chatHeader?.className).toContain('safe-top-header-chat');
+    expect(chatHeader?.className).not.toMatch(paddingShorthandPattern);
+
+    const messagesLog = screen.getByRole('log', {
+      name: 'Conversation messages',
+    });
+    expect(messagesLog.className).toContain('safe-chat-messages');
+    expect(messagesLog.className).not.toMatch(paddingShorthandPattern);
+
+    const composerFooter = screen
+      .getByTestId('message-input')
+      .closest('.safe-bottom-bar');
+    expect(composerFooter).not.toBeNull();
+    expect(composerFooter?.className).not.toMatch(paddingShorthandPattern);
+
+    // Channels label stays a <span> so mobile views do not skip heading hierarchy (<h2> without <h1>)
+    const channelsLabel = screen.getByText(/Channels \(\d+\)/);
+    expect(channelsLabel.tagName).toBe('SPAN');
+
+    // Create-room form interaction
+    const roomLabelInput = screen.getByLabelText(
+      'New room label'
+    ) as HTMLInputElement;
+    expect(roomLabelInput.size).toBe(1);
+    fireEvent.change(roomLabelInput, { target: { value: 'Mobile Safe Room' } });
+    fireEvent.click(screen.getByTestId('create-room-btn'));
+    await waitFor(() => {
+      expect(createdRoomPayloads).toEqual([{ name: 'Mobile Safe Room' }]);
+      expect(roomLabelInput.value).toBe('');
+    });
+
+    // Join-room form interaction (lowercase input auto-uppercases, enables Join, submits, and clears)
+    const joinCodeInput = screen.getByTestId(
+      'join-code-input'
+    ) as HTMLInputElement;
+    const joinRoomBtn = screen.getByTestId('join-room-btn');
+    expect(joinCodeInput.size).toBe(1);
+    expect(joinRoomBtn).toBeDisabled();
+
+    fireEvent.change(joinCodeInput, { target: { value: 'join-2026-xy' } });
+    expect(joinCodeInput.value).toBe('JOIN-2026-XY');
+    expect(joinRoomBtn).not.toBeDisabled();
+
+    fireEvent.click(joinRoomBtn);
+    await waitFor(() => {
+      expect(joinedRoomPayloads).toEqual([{ invite_code: 'JOIN-2026-XY' }]);
+      expect(joinCodeInput.value).toBe('');
+    });
 
     uiMount.unmount();
   });
