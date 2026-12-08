@@ -319,6 +319,7 @@ class CallSession:
     state: Literal["ringing", "active", "ended"] = "ringing"
     screen_share_owner_id: str | None = None
     screen_share_owner_device_id: int | None = None
+    screen_share_viewer_paused: bool = False
     has_video_mline: bool = False
     created_at_iso: str = ""
     answered_at_iso: str | None = None
@@ -333,6 +334,38 @@ class CallSession:
     def clear_screen_share(self) -> None:
         self.screen_share_owner_id = None
         self.screen_share_owner_device_id = None
+        self.screen_share_viewer_paused = False
+
+    def build_call_history_payload(
+        self, reason: str, ended_at_iso: str, *, now_mono: float | None = None
+    ) -> dict[str, Any]:
+        """Build non-media call-history metadata for chat timeline persistence."""
+        now_m = time.monotonic() if now_mono is None else now_mono
+        if self.answered_at_mono is not None:
+            outcome = "completed"
+            duration_seconds = max(0, int(round(now_m - self.answered_at_mono)))
+        else:
+            duration_seconds = 0
+            if reason in ("declined", "busy"):
+                outcome = "rejected"
+            elif reason == "no_answer":
+                outcome = "missed"
+            elif reason in ("cancelled", "peer_disconnected"):
+                outcome = "cancelled"
+            else:
+                outcome = "missed"
+        return {
+            "version": 1,
+            "call_id": self.call_id,
+            "caller_id": self.caller_id,
+            "callee_id": self.callee_id,
+            "outcome": outcome,
+            "reason": reason,
+            "duration_seconds": duration_seconds,
+            "started_at": self.created_at_iso,
+            "answered_at": self.answered_at_iso,
+            "ended_at": ended_at_iso,
+        }
 
     def involves_user(self, user_id: str) -> bool:
         return user_id == self.caller_id or user_id == self.callee_id
@@ -368,6 +401,7 @@ class CallSession:
             },
             "screen_sharing_user_id": owner,
             "screen_sharing_user_ids": [owner] if owner else [],
+            "screen_share_viewer_paused": bool(owner and self.screen_share_viewer_paused),
             "created_at": self.created_at_iso,
             "answered_at": self.answered_at_iso,
         }
@@ -600,6 +634,7 @@ class CallManager:
                     return session, "screen_share_busy"
                 session.screen_share_owner_id = user_id
                 session.screen_share_owner_device_id = did
+                session.screen_share_viewer_paused = False
                 session.has_video_mline = True
                 return session, None
 
@@ -615,6 +650,24 @@ class CallManager:
             ):
                 return session, "not_screen_share_owner"
             session.clear_screen_share()
+            return session, None
+
+    def set_screen_share_viewer_paused(
+        self, call_id: str, user_id: str, device_id: int, paused: bool
+    ) -> tuple[CallSession | None, str | None]:
+        """
+        Update the viewer's own local screen-share pause/resume state without altering
+        screen-share ownership. Only the non-owner participant may toggle viewing pause.
+        """
+        with self._lock:
+            session, err = self.authorize_media_signal(call_id, user_id, device_id)
+            if err or not session:
+                return None, err
+            if session.screen_share_owner_id is None:
+                return session, "no_active_screen_share"
+            if session.screen_share_owner_id == user_id:
+                return session, "owner_cannot_pause_viewer"
+            session.screen_share_viewer_paused = bool(paused)
             return session, None
 
     def end_call(

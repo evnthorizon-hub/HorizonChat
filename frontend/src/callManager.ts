@@ -12,6 +12,7 @@ import {
   CallParticipantInfo,
   CallSessionInfo,
   CallSignalingEvent,
+  ChatMessage,
 } from './types';
 import type { PluginListenerHandle } from '@capacitor/core';
 
@@ -130,6 +131,8 @@ export function createInitialCallState(): ActiveCallUiState {
     localScreenSharing: false,
     remoteScreenSharing: false,
     screenShareOwnerId: null,
+    remoteScreenPaused: false,
+    peerViewingPaused: false,
     durationSeconds: 0,
     minimized: false,
     error: null,
@@ -202,6 +205,7 @@ export interface CallControllerHooks {
   onStateChange: (state: ActiveCallUiState) => void;
   onRemoteAudioStream: (stream: MediaStream | null) => void;
   onRemoteScreenStream: (stream: MediaStream | null) => void;
+  onCallHistoryMessage?: (roomId: string, message: ChatMessage) => void;
   onFeedback?: (message: string) => void;
 }
 
@@ -1066,6 +1070,45 @@ export class HorizonWebRtcCallController {
     this.emitState({ minimized });
   }
 
+  /**
+   * Pause or resume only the local viewer's screen-share rendering without altering
+   * screen-share ownership or interrupting voice audio.
+   */
+  public setRemoteScreenPaused(paused: boolean): void {
+    if (
+      !this.state.callId ||
+      !this.state.remoteScreenSharing ||
+      this.state.localScreenSharing
+    ) {
+      return;
+    }
+    const nextPaused = Boolean(paused);
+    if (this.state.remoteScreenPaused === nextPaused) return;
+
+    // Disable/re-enable ONLY the remote video track — voice audio track stays untouched
+    if (this.remoteVideoTrack && this.remoteVideoTrack.readyState === 'live') {
+      this.remoteVideoTrack.enabled = !nextPaused;
+    }
+    if (this.remoteScreenStream) {
+      for (const track of this.remoteScreenStream.getVideoTracks()) {
+        if (track.readyState === 'live') {
+          track.enabled = !nextPaused;
+        }
+      }
+    }
+
+    this.emitState({ remoteScreenPaused: nextPaused });
+    this.hooks.sendSignal({
+      type: 'call_screen_pause_state',
+      call_id: this.state.callId,
+      paused: nextPaused,
+    });
+  }
+
+  public toggleRemoteScreenPause(): void {
+    this.setRemoteScreenPaused(!this.state.remoteScreenPaused);
+  }
+
   public async startScreenShare(): Promise<void> {
     if (
       (this.state.status !== 'active' && this.state.status !== 'reconnecting') ||
@@ -1289,6 +1332,7 @@ export class HorizonWebRtcCallController {
 
     this.emitState({
       localScreenSharing: false,
+      peerViewingPaused: false,
       ...(this.state.screenShareOwnerId === selfId
         ? { screenShareOwnerId: null }
         : {}),
@@ -1361,9 +1405,15 @@ export class HorizonWebRtcCallController {
       const selfId = this.hooks.getSelfUserId();
       const serverOwner = serverCall.screen_sharing_user_id ?? null;
       const remoteOwns = Boolean(serverOwner && serverOwner !== selfId);
+      const localOwns = Boolean(serverOwner && serverOwner === selfId);
+      const serverViewerPaused = Boolean(
+        serverOwner && serverCall.screen_share_viewer_paused
+      );
       if (
         serverOwner !== this.state.screenShareOwnerId ||
-        remoteOwns !== this.state.remoteScreenSharing
+        remoteOwns !== this.state.remoteScreenSharing ||
+        (localOwns && serverViewerPaused !== this.state.peerViewingPaused) ||
+        (!remoteOwns && this.state.remoteScreenPaused)
       ) {
         if (!remoteOwns && this.remoteScreenStream) {
           this.remoteScreenStream = null;
@@ -1372,6 +1422,8 @@ export class HorizonWebRtcCallController {
         this.emitState({
           screenShareOwnerId: serverOwner,
           remoteScreenSharing: remoteOwns,
+          peerViewingPaused: localOwns ? serverViewerPaused : false,
+          remoteScreenPaused: remoteOwns ? this.state.remoteScreenPaused : false,
         });
       }
     }
@@ -1642,10 +1694,15 @@ export class HorizonWebRtcCallController {
         ) {
           return;
         }
+        if (this.remoteVideoTrack && this.remoteVideoTrack.readyState === 'live') {
+          this.remoteVideoTrack.enabled = true;
+        }
         this.remoteScreenStream = null;
         this.hooks.onRemoteScreenStream(null);
         this.emitState({
           remoteScreenSharing: false,
+          remoteScreenPaused: false,
+          peerViewingPaused: false,
           screenShareOwnerId: null,
         });
         return;
@@ -1664,6 +1721,9 @@ export class HorizonWebRtcCallController {
         });
       }
 
+      if (this.remoteVideoTrack && this.remoteVideoTrack.readyState === 'live') {
+        this.remoteVideoTrack.enabled = true;
+      }
       if (!this.remoteScreenStream) {
         // Re-attach reused Unified Plan remote video receiver track on Share #2+
         const restored = this.findLiveRemoteVideoStream();
@@ -1674,9 +1734,23 @@ export class HorizonWebRtcCallController {
       }
       this.emitState({
         remoteScreenSharing: true,
+        remoteScreenPaused: false,
+        peerViewingPaused: false,
         localScreenSharing: ownerId === selfId ? this.state.localScreenSharing : false,
         screenShareOwnerId: ownerId,
       });
+      return;
+    }
+
+    if (ev.type === 'call_screen_pause_state') {
+      if (this.state.callId !== ev.call_id) return;
+      if (!this.state.localScreenSharing) return;
+      const paused = Boolean(ev.paused);
+      this.emitState({ peerViewingPaused: paused });
+      // On Resume, immediately push a fresh live frame so even a static screen updates instantly
+      if (!paused) {
+        this.screenSession?.requestImmediateFrame?.();
+      }
       return;
     }
 
@@ -1712,6 +1786,12 @@ export class HorizonWebRtcCallController {
     }
 
     if (ev.type === 'call_ended') {
+      if (ev.history_message && (ev.room_id || ev.history_message.room_id)) {
+        this.hooks.onCallHistoryMessage?.(
+          ev.room_id || ev.history_message.room_id,
+          ev.history_message
+        );
+      }
       if (this.state.callId && this.state.callId !== ev.call_id) return;
       const reasonMessages: Record<string, string> = {
         declined: 'Call declined.',

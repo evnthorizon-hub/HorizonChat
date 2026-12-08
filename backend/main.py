@@ -2193,7 +2193,7 @@ def create_app(
     app = FastAPI(
         title="HorizonChat API",
         description="Anonymous 1-to-1 real-time E2EE messaging backend",
-        version="1.2.0",
+        version="1.0.0",
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
@@ -3861,16 +3861,52 @@ def create_app(
 
         return sent_count
 
+    async def persist_and_broadcast_call_history(
+        session: Any, reason: str
+    ) -> dict[str, Any] | None:
+        """
+        Persist a single deduplicated call-history entry in SQLite for the room and
+        broadcast it to active room sockets so both participants stay synchronized.
+        """
+        ended_at = utc_now_iso()
+        history_payload = session.build_call_history_payload(reason, ended_at)
+        try:
+            msg, created = db.create_call_history_message(
+                room_id=session.room_id,
+                caller_id=session.caller_id,
+                call_id=session.call_id,
+                payload_json=json.dumps(history_payload, separators=(",", ":")),
+                created_at_iso=ended_at,
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist call history for %s: %s", session.call_id, exc)
+            return None
+        if msg and created:
+            msg_event = {
+                "type": "message",
+                "room_id": session.room_id,
+                "message": msg,
+            }
+            await manager.broadcast_to_room(session.room_id, msg_event)
+            for participant_id in (session.caller_id, session.callee_id):
+                await manager.send_to_user(
+                    participant_id, msg_event, exclude_room_id=session.room_id
+                )
+        return msg
+
     async def notify_expired_ringing_calls() -> None:
         expired = call_manager.prune_expired_ringing()
         for session in expired:
             cancel_call_disconnect_timers(session)
-            payload = {
+            history_msg = await persist_and_broadcast_call_history(session, "no_answer")
+            payload: dict[str, Any] = {
                 "type": "call_ended",
                 "call_id": session.call_id,
                 "room_id": session.room_id,
                 "reason": "no_answer",
             }
+            if history_msg:
+                payload["history_message"] = history_msg
             if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
                 await manager.send_call_event_to_device(
                     session.caller_id, session.caller_device_id, payload
@@ -3902,6 +3938,7 @@ def create_app(
             "call_answer",
             "call_ice",
             "call_screen_state",
+            "call_screen_pause_state",
             "call_end",
         ):
             return False
@@ -4105,13 +4142,16 @@ def create_app(
             if isinstance(raw_reason, str) and raw_reason.strip() in ("declined", "busy"):
                 reason = raw_reason.strip()
 
-            ended_payload = {
+            history_msg = await persist_and_broadcast_call_history(session, reason)
+            ended_payload: dict[str, Any] = {
                 "type": "call_ended",
                 "call_id": session.call_id,
                 "room_id": session.room_id,
                 "reason": reason,
                 "ended_by": user_id,
             }
+            if history_msg:
+                ended_payload["history_message"] = history_msg
             if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
                 await manager.send_call_event_to_device(
                     session.caller_id, session.caller_device_id, ended_payload
@@ -4137,6 +4177,7 @@ def create_app(
                 return True
 
             cancel_call_disconnect_timers(session)
+            history_msg = await persist_and_broadcast_call_history(session, "cancelled")
             ended_payload = {
                 "type": "call_ended",
                 "call_id": session.call_id,
@@ -4144,6 +4185,8 @@ def create_app(
                 "reason": "cancelled",
                 "ended_by": user_id,
             }
+            if history_msg:
+                ended_payload["history_message"] = history_msg
             await websocket.send_json(ended_payload)
             await manager.send_call_event_to_user(session.callee_id, ended_payload)
             return True
@@ -4169,6 +4212,7 @@ def create_app(
                 and raw_reason.strip() in ("hangup", "failed", "timeout", "declined", "cancelled")
                 else "hangup"
             )
+            history_msg = await persist_and_broadcast_call_history(session, reason)
             ended_payload = {
                 "type": "call_ended",
                 "call_id": session.call_id,
@@ -4176,6 +4220,8 @@ def create_app(
                 "reason": reason,
                 "ended_by": user_id,
             }
+            if history_msg:
+                ended_payload["history_message"] = history_msg
             if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
                 await manager.send_call_event_to_device(
                     session.caller_id, session.caller_device_id, ended_payload
@@ -4349,6 +4395,40 @@ def create_app(
                 )
             return True
 
+        if msg_type == "call_screen_pause_state":
+            paused = bool(data.get("paused"))
+            existing_pause = call_manager.get_call(call_id)
+            if existing_pause and not db.is_room_member(existing_pause.room_id, user_id):
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not a member of this conversation."}
+                )
+                return True
+            session, err = call_manager.set_screen_share_viewer_paused(
+                call_id, user_id, device_id, paused
+            )
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to update screen viewing pause state."}
+                )
+                return True
+            if err or not session:
+                return True
+            peer_uid, peer_did = session.peer_endpoint_for(user_id)
+            if peer_did is not None:
+                await manager.send_call_event_to_device(
+                    peer_uid,
+                    peer_did,
+                    {
+                        "type": "call_screen_pause_state",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                        "from_user_id": user_id,
+                        "owner_user_id": session.screen_share_owner_id,
+                        "paused": paused,
+                    },
+                )
+            return True
+
         return False
 
     def cancel_pending_device_disconnect(user_id: str, device_id: int) -> None:
@@ -4375,13 +4455,18 @@ def create_app(
         if not ended_session:
             return
         cancel_call_disconnect_timers(ended_session)
-        ended_payload = {
+        history_msg = await persist_and_broadcast_call_history(
+            ended_session, "peer_disconnected"
+        )
+        ended_payload: dict[str, Any] = {
             "type": "call_ended",
             "call_id": ended_session.call_id,
             "room_id": ended_session.room_id,
             "reason": "peer_disconnected",
             "ended_by": user_id,
         }
+        if history_msg:
+            ended_payload["history_message"] = history_msg
         # Notify the disconnected device too as soon as it reconnects so it never stays stuck in reconnecting
         call_manager.record_ended_for_device(user_id, device_id, ended_payload)
         peer_uid, peer_did = ended_session.peer_endpoint_for(user_id)

@@ -12,6 +12,7 @@ const sharedProxy = {
   '/ws': {
     target: backendTarget.replace(/^http/, 'ws'),
     ws: true,
+    changeOrigin: true,
   },
 };
 

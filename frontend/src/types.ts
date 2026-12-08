@@ -124,6 +124,19 @@ export interface DecryptedStickerData {
   animated: boolean;
 }
 
+export interface CallHistoryEventData {
+  version?: number;
+  call_id: string;
+  caller_id: string;
+  callee_id: string;
+  outcome: 'completed' | 'missed' | 'rejected' | 'cancelled' | 'failed';
+  reason?: string;
+  duration_seconds: number;
+  started_at?: string;
+  answered_at?: string | null;
+  ended_at?: string;
+}
+
 export interface ChatMessage {
   id: string;
   seq_id?: number;
@@ -133,7 +146,7 @@ export interface ChatMessage {
   sender_name: string;
   sender_avatar: string;
   content: string;
-  message_type?: 'text' | 'image' | 'voice' | 'gif' | 'sticker';
+  message_type?: 'text' | 'image' | 'voice' | 'gif' | 'sticker' | 'call_event';
   attachment_mime?: string | null;
   reply_to_id?: string | null;
   delivered_at?: string | null;
@@ -148,6 +161,7 @@ export interface ChatMessage {
   decrypted_voice?: DecryptedVoiceData;
   decrypted_gif?: DecryptedGifData;
   decrypted_sticker?: DecryptedStickerData;
+  call_event_data?: CallHistoryEventData;
   is_encrypted?: boolean;
   decryption_failed?: boolean;
   protocol_version?: 1 | 2;
@@ -254,6 +268,7 @@ export interface CallSessionInfo {
   caller: CallParticipantInfo;
   callee: CallParticipantInfo;
   screen_sharing_user_id?: string | null;
+  screen_share_viewer_paused?: boolean;
   created_at?: string;
   answered_at?: string | null;
 }
@@ -326,11 +341,20 @@ export type CallSignalingEvent =
       message?: string;
     }
   | {
+      type: 'call_screen_pause_state';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      owner_user_id?: string | null;
+      paused: boolean;
+    }
+  | {
       type: 'call_ended';
       call_id: string;
       room_id?: string;
       reason: string;
       ended_by?: string;
+      history_message?: ChatMessage;
     };
 
 export type CallUiStatus =
@@ -353,6 +377,8 @@ export interface ActiveCallUiState {
   localScreenSharing: boolean;
   remoteScreenSharing: boolean;
   screenShareOwnerId: string | null;
+  remoteScreenPaused: boolean;
+  peerViewingPaused: boolean;
   durationSeconds: number;
   minimized: boolean;
   error: string | null;

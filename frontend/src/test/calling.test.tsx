@@ -2,12 +2,17 @@ import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  describeCallHistoryForUser,
+  mergeMessagesChronologically,
+  parseCallHistoryPayload,
+} from '../App';
+import {
   createInitialCallState,
   HorizonWebRtcCallController,
   tuneSdpForVoicePriority,
 } from '../callManager';
 import { CallOverlay } from '../components/CallOverlay';
-import { ActiveCallUiState } from '../types';
+import { ActiveCallUiState, ChatMessage } from '../types';
 
 class MockMediaTrack {
   kind: 'audio' | 'video';
@@ -1436,5 +1441,264 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
 
     vi.doUnmock('@capacitor/core');
     vi.resetModules();
+  });
+
+  it('pauses and resumes remote screen share with zero-backlog detach while keeping voice audio live and syncing owner state', async () => {
+    let latestState: ActiveCallUiState = createInitialCallState();
+    let remoteAudio: MediaStream | null = null;
+    let remoteScreen: MediaStream | null = null;
+
+    const controller = new HorizonWebRtcCallController({
+      getSelfUserId: () => 'user-bob',
+      sendSignal: (payload) => {
+        sentSignals.push(payload);
+        return true;
+      },
+      onStateChange: (s) => {
+        latestState = s;
+      },
+      onRemoteAudioStream: (s) => {
+        remoteAudio = s;
+      },
+      onRemoteScreenStream: (s) => {
+        remoteScreen = s;
+      },
+    });
+
+    await controller.handleSignalingEvent({
+      type: 'call_incoming',
+      call: {
+        call_id: 'call-pause-1',
+        room_id: 'room-pause',
+        state: 'ringing',
+        caller: { id: 'user-alice', display_name: 'Alice', avatar: 'nebula' },
+        callee: { id: 'user-bob', display_name: 'Bob', avatar: 'pulsar' },
+      },
+    });
+    await controller.acceptIncomingCall();
+    const pc = MockRTCPeerConnection.instances[0];
+    const { track: remoteAudioTrack } = pc.simulateRemoteTrack('audio');
+    pc.simulateConnected();
+
+    await controller.handleSignalingEvent({
+      type: 'call_screen_state',
+      call_id: 'call-pause-1',
+      room_id: 'room-pause',
+      from_user_id: 'user-alice',
+      owner_user_id: 'user-alice',
+      sharing: true,
+    });
+    const { track: remoteVideoTrack } = pc.simulateRemoteTrack('video');
+
+    const { rerender, unmount } = render(
+      <CallOverlay
+        callState={latestState}
+        remoteAudioStream={remoteAudio}
+        remoteScreenStream={remoteScreen}
+        onAccept={() => {}}
+        onReject={() => {}}
+        onCancel={() => {}}
+        onEnd={() => void controller.endCall('hangup')}
+        onToggleMute={() => controller.toggleMute()}
+        onToggleSpeaker={() => void controller.toggleSpeaker()}
+        onToggleScreenShare={() => void controller.startScreenShare()}
+        onToggleRemoteScreenPause={() => controller.toggleRemoteScreenPause()}
+        onToggleMinimize={(m) => controller.setMinimized(m)}
+      />
+    );
+
+    const videoEl = screen.getByTestId('remote-screen-video') as HTMLVideoElement;
+    const audioEl = screen.getByTestId('call-remote-audio') as HTMLAudioElement;
+    expect(videoEl.srcObject).toBe(remoteScreen);
+    expect(audioEl.srcObject).toBe(remoteAudio);
+
+    // 1. Repeated Pause -> Resume -> Pause: video track disabled & srcObject detached (zero backlog!),
+    //    while voice audio track + audio element remain 100% live and owner stays Alice!
+    sentSignals.length = 0;
+    fireEvent.click(screen.getByTestId('remote-screen-pause-btn'));
+    expect(latestState.remoteScreenPaused).toBe(true);
+    expect(latestState.screenShareOwnerId).toBe('user-alice');
+    expect(remoteVideoTrack.enabled).toBe(false);
+    expect(remoteAudioTrack.enabled).toBe(true);
+    expect(sentSignals).toContainEqual({
+      type: 'call_screen_pause_state',
+      call_id: 'call-pause-1',
+      paused: true,
+    });
+
+    rerender(
+      <CallOverlay
+        callState={latestState}
+        remoteAudioStream={remoteAudio}
+        remoteScreenStream={remoteScreen}
+        onAccept={() => {}}
+        onReject={() => {}}
+        onCancel={() => {}}
+        onEnd={() => void controller.endCall('hangup')}
+        onToggleMute={() => controller.toggleMute()}
+        onToggleSpeaker={() => void controller.toggleSpeaker()}
+        onToggleScreenShare={() => void controller.startScreenShare()}
+        onToggleRemoteScreenPause={() => controller.toggleRemoteScreenPause()}
+        onToggleMinimize={(m) => controller.setMinimized(m)}
+      />
+    );
+    expect(videoEl.srcObject).toBeNull();
+    expect(audioEl.srcObject).toBe(remoteAudio);
+    expect(screen.getByTestId('remote-screen-paused-badge')).toBeInTheDocument();
+
+    // 2. Resume -> immediately re-enables video track and re-attaches live stream
+    fireEvent.click(screen.getByTestId('remote-screen-pause-btn'));
+    expect(latestState.remoteScreenPaused).toBe(false);
+    expect(remoteVideoTrack.enabled).toBe(true);
+    expect(sentSignals).toContainEqual({
+      type: 'call_screen_pause_state',
+      call_id: 'call-pause-1',
+      paused: false,
+    });
+
+    rerender(
+      <CallOverlay
+        callState={latestState}
+        remoteAudioStream={remoteAudio}
+        remoteScreenStream={remoteScreen}
+        onAccept={() => {}}
+        onReject={() => {}}
+        onCancel={() => {}}
+        onEnd={() => void controller.endCall('hangup')}
+        onToggleMute={() => controller.toggleMute()}
+        onToggleSpeaker={() => void controller.toggleSpeaker()}
+        onToggleScreenShare={() => void controller.startScreenShare()}
+        onToggleRemoteScreenPause={() => controller.toggleRemoteScreenPause()}
+        onToggleMinimize={(m) => controller.setMinimized(m)}
+      />
+    );
+    expect(videoEl.srcObject).toBe(remoteScreen);
+    expect(screen.queryByTestId('remote-screen-paused-badge')).not.toBeInTheDocument();
+
+    // 3. Pause again, then owner stops sharing -> resets remoteScreenPaused cleanly
+    fireEvent.click(screen.getByTestId('remote-screen-pause-btn'));
+    expect(latestState.remoteScreenPaused).toBe(true);
+    await controller.handleSignalingEvent({
+      type: 'call_screen_state',
+      call_id: 'call-pause-1',
+      room_id: 'room-pause',
+      from_user_id: 'user-alice',
+      owner_user_id: null,
+      sharing: false,
+    });
+    expect(latestState.remoteScreenSharing).toBe(false);
+    expect(latestState.remoteScreenPaused).toBe(false);
+    expect(remoteVideoTrack.enabled).toBe(true);
+
+    unmount();
+    await controller.cleanupCall();
+  });
+
+  it('formats all call-history outcomes, deduplicates repeated WS events, and forwards history_message on call_ended', async () => {
+    const completedRaw = JSON.stringify({
+      version: 1,
+      call_id: 'call-h1',
+      caller_id: 'user-alice',
+      callee_id: 'user-bob',
+      outcome: 'completed',
+      duration_seconds: 125,
+    });
+    const parsedCompleted = parseCallHistoryPayload(completedRaw)!;
+    expect(describeCallHistoryForUser(parsedCompleted, 'user-alice')).toMatchObject({
+      label: 'Outgoing voice call',
+      durationLabel: '02:05',
+      isMissed: false,
+    });
+    expect(describeCallHistoryForUser(parsedCompleted, 'user-bob')).toMatchObject({
+      label: 'Incoming voice call',
+      durationLabel: '02:05',
+      isMissed: false,
+    });
+
+    const missedData = parseCallHistoryPayload(
+      JSON.stringify({
+        call_id: 'call-h2',
+        caller_id: 'user-alice',
+        callee_id: 'user-bob',
+        outcome: 'missed',
+        duration_seconds: 0,
+      })
+    )!;
+    expect(describeCallHistoryForUser(missedData, 'user-bob')).toMatchObject({
+      label: 'Missed voice call',
+      isMissed: true,
+      durationLabel: null,
+    });
+    expect(describeCallHistoryForUser(missedData, 'user-alice')).toMatchObject({
+      label: 'No answer',
+      isMissed: false,
+    });
+
+    const cancelledData = parseCallHistoryPayload(
+      JSON.stringify({
+        call_id: 'call-h3',
+        caller_id: 'user-alice',
+        callee_id: 'user-bob',
+        outcome: 'cancelled',
+        duration_seconds: 0,
+      })
+    )!;
+    expect(describeCallHistoryForUser(cancelledData, 'user-alice').label).toBe(
+      'Cancelled voice call'
+    );
+    expect(describeCallHistoryForUser(cancelledData, 'user-bob')).toMatchObject({
+      label: 'Missed voice call',
+      isMissed: true,
+    });
+
+    const rejectedData = parseCallHistoryPayload(
+      JSON.stringify({
+        call_id: 'call-h4',
+        caller_id: 'user-alice',
+        callee_id: 'user-bob',
+        outcome: 'rejected',
+        reason: 'declined',
+        duration_seconds: 0,
+      })
+    )!;
+    expect(describeCallHistoryForUser(rejectedData, 'user-alice').label).toBe('Call declined');
+    expect(describeCallHistoryForUser(rejectedData, 'user-bob').label).toBe('Declined voice call');
+
+    // Deduplication across WS reconnect / duplicate delivery (by id AND by client_msg_id)
+    const msgA: ChatMessage = {
+      id: 'msg-call-1',
+      seq_id: 10,
+      room_id: 'room-h',
+      sender_id: 'user-alice',
+      sender_name: 'Alice',
+      sender_avatar: 'nebula',
+      content: completedRaw,
+      message_type: 'call_event',
+      client_msg_id: 'call:call-h1',
+      created_at: '2026-12-08T10:00:00Z',
+    };
+    const msgDupSameKey: ChatMessage = { ...msgA, id: 'msg-call-1-retry' };
+    const merged = mergeMessagesChronologically([msgA], [msgA, msgDupSameKey]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].id).toBe('msg-call-1');
+
+    // Controller delivers history_message from call_ended to chat timeline hook
+    const onCallHistoryMessage = vi.fn();
+    const controller = new HorizonWebRtcCallController({
+      getSelfUserId: () => 'user-alice',
+      sendSignal: () => true,
+      onStateChange: () => {},
+      onRemoteAudioStream: () => {},
+      onRemoteScreenStream: () => {},
+      onCallHistoryMessage,
+    });
+    await controller.handleSignalingEvent({
+      type: 'call_ended',
+      call_id: 'call-h1',
+      room_id: 'room-h',
+      reason: 'hangup',
+      history_message: msgA,
+    });
+    expect(onCallHistoryMessage).toHaveBeenCalledWith('room-h', msgA);
   });
 });

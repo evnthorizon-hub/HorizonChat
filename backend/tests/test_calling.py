@@ -807,4 +807,195 @@ def test_single_screen_share_atomic_acquisition_ownership_and_cleanup(tmp_path):
             assert client.get("/api/calls/active", headers=b_hdrs).json()["call"] is None
 
 
+def test_call_history_persistence_dedupe_outcomes_and_pause_resume_sync(tmp_path):
+    import json
+    import time
+
+    db_file = str(tmp_path / "calls_history_pause.db")
+    app = create_app(db_path=db_file, call_disconnect_grace_seconds=0.1)
+
+    with TestClient(app) as client:
+        alice, alice_tok = _create_user(client, "Alice-Hist")
+        bob, bob_tok = _create_user(client, "Bob-Hist")
+        a_hdrs = {"Authorization": f"Bearer {alice_tok}"}
+        b_hdrs = {"Authorization": f"Bearer {bob_tok}"}
+
+        room = client.post("/api/rooms", json={"name": "History Room"}, headers=a_hdrs).json()["room"]
+        room_id = room["id"]
+        client.post("/api/rooms/join", json={"invite_code": room["invite_code"]}, headers=b_hdrs)
+
+        # Seed a regular encrypted message first to confirm E2EE history is untouched
+        db_direct = Database(db_file)
+        db_direct.create_message(room_id, alice["id"], "e2ee:v1:ciphertext-preserved", "text")
+
+        with client.websocket_connect(
+            "/ws/user", subprotocols=["horizonchat", f"bearer.{alice_tok}"]
+        ) as ws_a, client.websocket_connect(
+            "/ws/user", subprotocols=["horizonchat", f"bearer.{bob_tok}"]
+        ) as ws_b, client.websocket_connect(
+            f"/ws/{room_id}", subprotocols=["horizonchat", f"bearer.{alice_tok}"]
+        ) as ws_room_a:
+            # Consume initial room presence event
+            assert ws_room_a.receive_json()["type"] == "presence"
+
+            # 1. Answered call + screen-share viewer Pause/Resume synchronization + hangup history
+            ws_a.send_json({"type": "call_invite", "room_id": room_id})
+            c1 = ws_a.receive_json()["call"]["call_id"]
+            assert ws_b.receive_json()["type"] == "call_incoming"
+            ws_b.send_json({"type": "call_accept", "call_id": c1})
+            assert ws_b.receive_json()["type"] == "call_accepted"
+            assert ws_a.receive_json()["type"] == "call_accepted"
+
+            # Alice shares screen -> Bob pauses -> Bob resumes -> Alice stops while Bob paused
+            ws_a.send_json({"type": "call_screen_state", "call_id": c1, "sharing": True})
+            assert ws_b.receive_json()["type"] == "call_screen_state"
+
+            ws_b.send_json({"type": "call_screen_pause_state", "call_id": c1, "paused": True})
+            pause_ev = ws_a.receive_json()
+            assert pause_ev["type"] == "call_screen_pause_state"
+            assert pause_ev["paused"] is True
+            assert pause_ev["owner_user_id"] == alice["id"]
+            active_mid = client.get("/api/calls/active", headers=a_hdrs).json()["call"]
+            assert active_mid["screen_sharing_user_id"] == alice["id"]
+            assert active_mid["screen_share_viewer_paused"] is True
+
+            ws_b.send_json({"type": "call_screen_pause_state", "call_id": c1, "paused": False})
+            resume_ev = ws_a.receive_json()
+            assert resume_ev["type"] == "call_screen_pause_state"
+            assert resume_ev["paused"] is False
+
+            ws_b.send_json({"type": "call_screen_pause_state", "call_id": c1, "paused": True})
+            assert ws_a.receive_json()["paused"] is True
+            ws_a.send_json({"type": "call_screen_state", "call_id": c1, "sharing": False})
+            assert ws_b.receive_json()["sharing"] is False
+            active_after_stop = client.get("/api/calls/active", headers=a_hdrs).json()["call"]
+            assert active_after_stop["screen_sharing_user_id"] is None
+            assert active_after_stop["screen_share_viewer_paused"] is False
+
+            time.sleep(0.05)
+            ws_a.send_json({"type": "call_end", "call_id": c1, "reason": "hangup"})
+            end_a = ws_a.receive_json()
+            end_b = ws_b.receive_json()
+            room_hist_1 = ws_room_a.receive_json()
+            assert end_a["type"] == "call_ended" and "history_message" in end_a
+            assert end_b["type"] == "call_ended" and end_b["history_message"]["id"] == end_a["history_message"]["id"]
+            assert room_hist_1["type"] == "message"
+            assert room_hist_1["message"]["message_type"] == "call_event"
+            p1 = json.loads(room_hist_1["message"]["content"])
+            assert p1["call_id"] == c1 and p1["outcome"] == "completed"
+            assert p1["caller_id"] == alice["id"] and p1["callee_id"] == bob["id"]
+
+            # Repeated call_end or DB insert for the same call_id MUST NOT duplicate history!
+            ws_b.send_json({"type": "call_end", "call_id": c1, "reason": "hangup"})
+            assert ws_b.receive_json()["type"] == "call_ended"
+            dup_msg, dup_created = db_direct.create_call_history_message(
+                room_id=room_id,
+                caller_id=alice["id"],
+                call_id=c1,
+                payload_json=room_hist_1["message"]["content"],
+            )
+            assert dup_created is False and dup_msg["id"] == room_hist_1["message"]["id"]
+
+            # 2. Rejected call -> outcome == 'rejected'
+            ws_a.send_json({"type": "call_invite", "room_id": room_id})
+            c2 = ws_a.receive_json()["call"]["call_id"]
+            assert ws_b.receive_json()["type"] == "call_incoming"
+            ws_b.send_json({"type": "call_reject", "call_id": c2, "reason": "declined"})
+            assert ws_a.receive_json()["type"] == "call_ended"
+            assert ws_b.receive_json()["type"] == "call_ended"
+            room_hist_2 = ws_room_a.receive_json()
+            p2 = json.loads(room_hist_2["message"]["content"])
+            assert p2["call_id"] == c2 and p2["outcome"] == "rejected" and p2["duration_seconds"] == 0
+
+            # 3. Cancelled call before answer -> outcome == 'cancelled' (rendered as Missed for callee)
+            ws_b.send_json({"type": "call_invite", "room_id": room_id})
+            c3 = ws_b.receive_json()["call"]["call_id"]
+            assert ws_a.receive_json()["type"] == "call_incoming"
+            ws_b.send_json({"type": "call_cancel", "call_id": c3})
+            assert ws_b.receive_json()["type"] == "call_ended"
+            assert ws_a.receive_json()["type"] == "call_ended"
+            room_hist_3 = ws_room_a.receive_json()
+            p3 = json.loads(room_hist_3["message"]["content"])
+            assert p3["call_id"] == c3 and p3["outcome"] == "cancelled" and p3["caller_id"] == bob["id"]
+
+    # 4. Restart persistence & identical history for both participants (plus E2EE message preserved!)
+    app_restarted = create_app(db_path=db_file)
+    with TestClient(app_restarted) as client2:
+        msgs_a = client2.get(f"/api/rooms/{room_id}/messages", headers=a_hdrs).json()["messages"]
+        msgs_b = client2.get(f"/api/rooms/{room_id}/messages", headers=b_hdrs).json()["messages"]
+        assert [m["id"] for m in msgs_a] == [m["id"] for m in msgs_b]
+        assert msgs_a[0]["content"] == "e2ee:v1:ciphertext-preserved"
+        call_events = [m for m in msgs_a if m["message_type"] == "call_event"]
+        assert len(call_events) == 3
+        assert [json.loads(m["content"])["outcome"] for m in call_events] == [
+            "completed",
+            "rejected",
+            "cancelled",
+        ]
+
+
+def test_cross_platform_android_and_desktop_room_join_and_auth_enforcement(tmp_path):
+    """
+    Verify PC (Desktop Web) <-> Android room creation, invite-code normalization,
+    call signaling on a shared backend, and strict rejection of bad codes & unauthorized access.
+    """
+    db_file = str(tmp_path / "cross_platform.db")
+    app = create_app(db_path=db_file)
+
+    with TestClient(app) as client:
+        android_user, android_tok = _create_user(client, "Android-Phone")
+        desktop_user, desktop_tok = _create_user(client, "Desktop-PC")
+        intruder, intruder_tok = _create_user(client, "Unauthorized-User")
+
+        android_hdrs = {
+            "Authorization": f"Bearer {android_tok}",
+            "Origin": "https://localhost",
+            "User-Agent": "HorizonChat-Android-Capacitor",
+        }
+        desktop_hdrs = {
+            "Authorization": f"Bearer {desktop_tok}",
+            "Origin": "http://localhost:5173",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        }
+        intruder_hdrs = {"Authorization": f"Bearer {intruder_tok}"}
+
+        # 1. Android creates room -> Desktop joins using lowercase/spaces/no-hyphens variant
+        r1 = client.post("/api/rooms", json={"name": "Android to PC"}, headers=android_hdrs).json()["room"]
+        messy_code = "  " + r1["invite_code"].lower().replace("-", " ") + "  "
+        join_pc = client.post("/api/rooms/join", json={"invite_code": messy_code}, headers=desktop_hdrs)
+        assert join_pc.status_code == 200
+        assert join_pc.json()["room"]["id"] == r1["id"]
+
+        # 2. Desktop creates room -> Android joins with canonical code
+        r2 = client.post("/api/rooms", json={"name": "PC to Android"}, headers=desktop_hdrs).json()["room"]
+        join_and = client.post("/api/rooms/join", json={"invite_code": r2["invite_code"]}, headers=android_hdrs)
+        assert join_and.status_code == 200
+        assert join_and.json()["room"]["id"] == r2["id"]
+
+        # 3. Invalid room code strictly rejected (404), full 1-to-1 room strictly rejected for 3rd user (403)
+        bad_join = client.post("/api/rooms/join", json={"invite_code": "ZZZZ-ZZZZ-ZZ"}, headers=desktop_hdrs)
+        assert bad_join.status_code == 404
+        unauth_join = client.post("/api/rooms/join", json={"invite_code": r1["invite_code"]}, headers=intruder_hdrs)
+        assert unauth_join.status_code == 403
+        unauth_msgs = client.get(f"/api/rooms/{r1['id']}/messages", headers=intruder_hdrs)
+        assert unauth_msgs.status_code == 403
+
+        # 4. Android <-> PC call invite & accept works symmetrically over the shared backend
+        with client.websocket_connect(
+            "/ws/user", subprotocols=["horizonchat", f"bearer.{android_tok}"]
+        ) as ws_and, client.websocket_connect(
+            "/ws/user", subprotocols=["horizonchat", f"bearer.{desktop_tok}"]
+        ) as ws_pc:
+            ws_and.send_json({"type": "call_invite", "room_id": r1["id"]})
+            c_id = ws_and.receive_json()["call"]["call_id"]
+            assert ws_pc.receive_json()["call"]["call_id"] == c_id
+            ws_pc.send_json({"type": "call_accept", "call_id": c_id})
+            assert ws_pc.receive_json()["type"] == "call_accepted"
+            assert ws_and.receive_json()["type"] == "call_accepted"
+            ws_pc.send_json({"type": "call_end", "call_id": c_id, "reason": "hangup"})
+            assert ws_and.receive_json()["type"] == "call_ended"
+            assert ws_pc.receive_json()["type"] == "call_ended"
+
+
+
 

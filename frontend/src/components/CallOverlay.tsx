@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Lock,
   Maximize2,
@@ -7,9 +7,11 @@ import {
   Minimize2,
   MonitorOff,
   MonitorUp,
+  Pause,
   Phone,
   PhoneIncoming,
   PhoneOff,
+  Play,
   Volume2,
   Volume1,
   WifiOff,
@@ -28,6 +30,7 @@ interface CallOverlayProps {
   onToggleMute: () => void;
   onToggleSpeaker: () => void;
   onToggleScreenShare: () => void;
+  onToggleRemoteScreenPause?: () => void;
   onToggleMinimize: (minimized: boolean) => void;
 }
 
@@ -48,13 +51,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onToggleMute,
   onToggleSpeaker,
   onToggleScreenShare,
+  onToggleRemoteScreenPause,
   onToggleMinimize,
 }) => {
   const incomingDialogRef = useRef<HTMLDialogElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteScreenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const programmaticDetachRef = useRef(false);
+  const wasPausedRef = useRef(false);
+  const [hasFrozenSnapshot, setHasFrozenSnapshot] = useState(false);
+  const [awaitingLiveResumeFrame, setAwaitingLiveResumeFrame] = useState(false);
 
-  // Attach remote audio stream whenever present
+  // Attach remote audio stream whenever present (strictly independent of screen-share pause/resume)
   useEffect(() => {
     const audioEl = remoteAudioRef.current;
     if (!audioEl) return;
@@ -62,21 +71,131 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       audioEl.srcObject = remoteAudioStream;
     }
     if (remoteAudioStream && typeof audioEl.play === 'function') {
-      audioEl.play().catch(() => {});
+      Promise.resolve(audioEl.play()).catch(() => {});
     }
   }, [remoteAudioStream]);
 
-  // Attach remote screen-share video stream whenever present
+  // Manage zero-backlog screen-share Pause/Resume:
+  // - On Pause: snapshot the current live frame onto freezeCanvas and detach videoEl.srcObject = null
+  //   so Chromium's WebMediaPlayerMS drops its frame sink immediately (zero stale frame queue, zero A/V drift).
+  // - On Resume: re-attach remoteScreenStream cleanly to get a fresh live media clock & immediately
+  //   paint the latest live frame, keeping the snapshot visible until the first live frame arrives.
   useEffect(() => {
     const videoEl = remoteScreenVideoRef.current;
+    const freezeCanvas = freezeCanvasRef.current;
+    const isPaused = Boolean(callState.remoteScreenPaused);
+    const prevPaused = wasPausedRef.current;
+    wasPausedRef.current = isPaused;
+
+    if (!callState.remoteScreenSharing || !remoteScreenStream) {
+      if (videoEl && videoEl.srcObject !== null) {
+        programmaticDetachRef.current = true;
+        videoEl.srcObject = null;
+        programmaticDetachRef.current = false;
+      }
+      setHasFrozenSnapshot(false);
+      setAwaitingLiveResumeFrame(false);
+      return;
+    }
+
     if (!videoEl) return;
+
+    if (isPaused) {
+      if (
+        !prevPaused &&
+        freezeCanvas &&
+        videoEl.videoWidth > 0 &&
+        videoEl.videoHeight > 0
+      ) {
+        try {
+          freezeCanvas.width = videoEl.videoWidth;
+          freezeCanvas.height = videoEl.videoHeight;
+          const ctx = freezeCanvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(videoEl, 0, 0, freezeCanvas.width, freezeCanvas.height);
+            setHasFrozenSnapshot(true);
+          }
+        } catch {
+          // ignore snapshot capture error in restricted environments
+        }
+      }
+      // Detach srcObject to destroy any buffered video playback queue while voice audio continues live
+      if (videoEl.srcObject !== null) {
+        programmaticDetachRef.current = true;
+        videoEl.srcObject = null;
+        programmaticDetachRef.current = false;
+      }
+      setAwaitingLiveResumeFrame(false);
+      return;
+    }
+
+    // Active / Resumed viewing: bind live stream cleanly (fresh sink = instant latest live frame, no catch-up lag)
+    if (prevPaused) {
+      setAwaitingLiveResumeFrame(true);
+    }
     if (videoEl.srcObject !== remoteScreenStream) {
       videoEl.srcObject = remoteScreenStream;
     }
-    if (remoteScreenStream && typeof videoEl.play === 'function') {
-      videoEl.play().catch(() => {});
+    if (typeof videoEl.play === 'function') {
+      Promise.resolve(videoEl.play()).catch(() => {});
     }
-  }, [remoteScreenStream, callState.minimized]);
+
+    let cancelled = false;
+    const clearFreezeOverlay = () => {
+      if (cancelled) return;
+      setAwaitingLiveResumeFrame(false);
+      setHasFrozenSnapshot(false);
+    };
+
+    const rVfc = (
+      videoEl as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+        cancelVideoFrameCallback?: (id: number) => void;
+      }
+    ).requestVideoFrameCallback;
+    let vfcId: number | null = null;
+    if (prevPaused && typeof rVfc === 'function') {
+      try {
+        vfcId = rVfc.call(videoEl, clearFreezeOverlay);
+      } catch {
+        // fall back to DOM events
+      }
+    }
+    videoEl.addEventListener('playing', clearFreezeOverlay, { once: true });
+    videoEl.addEventListener('loadeddata', clearFreezeOverlay, { once: true });
+    // Safety fallback so freeze overlay never lingers if stream frame arrives before listener registration
+    const safetyTimer = prevPaused
+      ? window.setTimeout(clearFreezeOverlay, 300)
+      : null;
+
+    return () => {
+      cancelled = true;
+      videoEl.removeEventListener('playing', clearFreezeOverlay);
+      videoEl.removeEventListener('loadeddata', clearFreezeOverlay);
+      if (safetyTimer !== null) {
+        window.clearTimeout(safetyTimer);
+      }
+      if (vfcId !== null) {
+        const cVfc = (
+          videoEl as HTMLVideoElement & {
+            cancelVideoFrameCallback?: (id: number) => void;
+          }
+        ).cancelVideoFrameCallback;
+        if (typeof cVfc === 'function') {
+          try {
+            cVfc.call(videoEl, vfcId);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+  }, [
+    remoteScreenStream,
+    callState.remoteScreenSharing,
+    callState.remoteScreenPaused,
+    callState.minimized,
+  ]);
 
   // Manage native modal <dialog> for incoming call ring per modern-web-guidance dialog rules
   useEffect(() => {
@@ -306,7 +425,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     aria-hidden="true"
                   />
                   <span className="truncate font-medium">
-                    You are sharing your screen · Voice active
+                    You are sharing your screen ·{' '}
+                    {callState.peerViewingPaused
+                      ? `${peerName} paused viewing`
+                      : 'Voice active'}
                   </span>
                 </div>
                 <button
@@ -353,6 +475,34 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     </span>
                     <button
                       type="button"
+                      onClick={() => onToggleRemoteScreenPause?.()}
+                      data-testid="remote-screen-pause-btn"
+                      aria-pressed={Boolean(callState.remoteScreenPaused)}
+                      aria-label={
+                        callState.remoteScreenPaused
+                          ? 'Resume live shared screen'
+                          : 'Pause shared screen view'
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                        callState.remoteScreenPaused
+                          ? 'bg-amber-500/25 text-amber-200 hover:bg-amber-500/35'
+                          : 'bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15]'
+                      }`}
+                    >
+                      {callState.remoteScreenPaused ? (
+                        <>
+                          <Play className="h-3 w-3" aria-hidden="true" />
+                          <span>Resume</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="h-3 w-3" aria-hidden="true" />
+                          <span>Pause</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleFullscreenScreen}
                       aria-label="Fullscreen shared screen"
                       className="rounded-lg bg-white/[0.07] p-1 text-zinc-200 hover:bg-white/[0.15]"
@@ -361,14 +511,48 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     </button>
                   </div>
                 </div>
-                <video
-                  ref={remoteScreenVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  data-testid="remote-screen-video"
-                  className="h-full max-h-[60vh] w-full flex-1 object-contain"
-                />
+                <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
+                  <video
+                    ref={remoteScreenVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    data-testid="remote-screen-video"
+                    onPause={() => {
+                      // Intercept native/fullscreen video pause so Chromium never queues stale frames
+                      if (
+                        !programmaticDetachRef.current &&
+                        !callState.remoteScreenPaused &&
+                        remoteScreenStream
+                      ) {
+                        onToggleRemoteScreenPause?.();
+                      }
+                    }}
+                    className={`h-full max-h-[60vh] w-full flex-1 object-contain ${
+                      callState.remoteScreenPaused ? 'invisible' : ''
+                    }`}
+                  />
+                  <canvas
+                    ref={freezeCanvasRef}
+                    data-testid="remote-screen-freeze-canvas"
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-0 m-auto h-full max-h-[60vh] w-full object-contain ${
+                      (callState.remoteScreenPaused || awaitingLiveResumeFrame) &&
+                      hasFrozenSnapshot
+                        ? 'block'
+                        : 'hidden'
+                    }`}
+                  />
+                  {callState.remoteScreenPaused && (
+                    <div
+                      data-testid="remote-screen-paused-badge"
+                      className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-400/30 bg-[#0c0c16]/90 px-3 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur-md"
+                    >
+                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Screen paused · Voice call live</span>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex flex-col items-center text-center">

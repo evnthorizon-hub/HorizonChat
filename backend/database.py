@@ -430,6 +430,13 @@ class Database:
                     WHERE client_msg_id IS NOT NULL;
                 """
             )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_unique_call_event
+                    ON messages(room_id, client_msg_id)
+                    WHERE message_type = 'call_event' AND client_msg_id IS NOT NULL;
+                """
+            )
 
             # Backfill legacy single-device users and one-time prekeys into user_devices (device_id = 1)
             conn.execute(
@@ -1875,6 +1882,109 @@ class Database:
             msg = dict(row)
             msg["reactions"] = []
             return self._normalize_message_dict(msg)
+
+    def create_call_history_message(
+        self,
+        *,
+        room_id: str,
+        caller_id: str,
+        call_id: str,
+        payload_json: str,
+        created_at_iso: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """
+        Persist an immutable, deduplicated call-history timeline record (`message_type='call_event'`)
+        in the existing messages table keyed by `client_msg_id='call:<call_id>'`.
+        Returns (message_dict, newly_created). Never touches E2EE keys or message ciphertext.
+        """
+        cleaned_call_id = (call_id or "").strip()[:56]
+        if not room_id or not caller_id or not cleaned_call_id:
+            return None, False
+        client_key = f"call:{cleaned_call_id}"
+        now = created_at_iso or utc_now_iso()
+        msg_id = str(uuid.uuid4())
+
+        select_existing_sql = """
+            SELECT m.rowid AS seq_id, m.id, m.room_id, m.sender_id,
+                   COALESCE(m.sender_device_id, 1) AS sender_device_id,
+                   u.display_name AS sender_name, u.avatar AS sender_avatar,
+                   m.content, m.message_type, m.attachment_mime, m.reply_to_id,
+                   m.client_msg_id, m.delivered_at, m.read_at,
+                   m.deleted_for_everyone_at, m.created_at
+            FROM messages m
+            JOIN users u ON u.id = m.sender_id
+            WHERE m.room_id = ? AND m.message_type = 'call_event' AND m.client_msg_id = ?
+        """
+
+        with self.connect(immediate=True) as conn:
+            existing_row = conn.execute(select_existing_sql, (room_id, client_key)).fetchone()
+            if existing_row:
+                msg = dict(existing_row)
+                msg["reactions"] = []
+                return self._normalize_message_dict(msg), False
+
+            room_exists = conn.execute(
+                "SELECT 1 FROM rooms WHERE id = ?", (room_id,)
+            ).fetchone()
+            caller_exists = conn.execute(
+                "SELECT 1 FROM users WHERE id = ?", (caller_id,)
+            ).fetchone()
+            if not room_exists or not caller_exists:
+                return None, False
+
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, room_id, sender_id, sender_device_id, content, message_type,
+                        attachment_mime, reply_to_id, client_msg_id,
+                        delivered_at, read_at, created_at
+                    )
+                    VALUES (?, ?, ?, 1, ?, 'call_event', NULL, NULL, ?, ?, NULL, ?)
+                    """,
+                    (
+                        msg_id,
+                        room_id,
+                        caller_id,
+                        payload_json,
+                        client_key,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                raced = conn.execute(select_existing_sql, (room_id, client_key)).fetchone()
+                if raced:
+                    msg = dict(raced)
+                    msg["reactions"] = []
+                    return self._normalize_message_dict(msg), False
+                return None, False
+
+            # Surface conversation again if either participant had hidden it, while preserving cleared_before_seq
+            conn.execute(
+                "UPDATE room_members SET hidden_at = NULL WHERE room_id = ? AND hidden_at IS NOT NULL",
+                (room_id,),
+            )
+
+            created_row = conn.execute(
+                """
+                SELECT m.rowid AS seq_id, m.id, m.room_id, m.sender_id,
+                       COALESCE(m.sender_device_id, 1) AS sender_device_id,
+                       u.display_name AS sender_name, u.avatar AS sender_avatar,
+                       m.content, m.message_type, m.attachment_mime, m.reply_to_id,
+                       m.client_msg_id, m.delivered_at, m.read_at,
+                       m.deleted_for_everyone_at, m.created_at
+                FROM messages m
+                JOIN users u ON u.id = m.sender_id
+                WHERE m.id = ?
+                """,
+                (msg_id,),
+            ).fetchone()
+            if not created_row:
+                return None, False
+            msg = dict(created_row)
+            msg["reactions"] = []
+            return self._normalize_message_dict(msg), True
 
     def get_room_messages(
         self,

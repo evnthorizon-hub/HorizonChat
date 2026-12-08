@@ -121,6 +121,7 @@ export interface ScreenCaptureSession {
   videoTrack: MediaStreamTrack;
   stop: () => Promise<void>;
   getStats?: () => ScreenCaptureStats;
+  requestImmediateFrame?: () => void;
 }
 
 /**
@@ -542,7 +543,15 @@ export async function startScreenCaptureSession(options: {
         transport: activeTransport,
       });
 
-      return { session: { stream, videoTrack, stop, getStats } };
+      return {
+        session: {
+          stream,
+          videoTrack,
+          stop,
+          getStats,
+          requestImmediateFrame: pushCanvasFrame,
+        },
+      };
     } catch (err) {
       nativeStopped = true;
       stopVideoTrackOnce();

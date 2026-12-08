@@ -20,6 +20,10 @@ import {
   Mic,
   Pause,
   Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOff,
+  PhoneOutgoing,
   Play,
   Plus,
   QrCode,
@@ -165,6 +169,7 @@ import {
 } from './navigation';
 import {
   ActiveCallUiState,
+  CallHistoryEventData,
   CallSignalingEvent,
   ChatMessage,
   DecryptedVoiceData,
@@ -176,26 +181,178 @@ import {
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '🔥', '😮', '🎉'];
 
-function mergeMessagesChronologically(
+export function parseCallHistoryPayload(
+  rawContent: string
+): CallHistoryEventData | null {
+  if (!rawContent) return null;
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.call_id !== 'string' ||
+      typeof parsed.caller_id !== 'string' ||
+      typeof parsed.callee_id !== 'string'
+    ) {
+      return null;
+    }
+    const rawOutcome = String(parsed.outcome || 'missed');
+    const outcome: CallHistoryEventData['outcome'] =
+      rawOutcome === 'completed' ||
+      rawOutcome === 'missed' ||
+      rawOutcome === 'rejected' ||
+      rawOutcome === 'cancelled' ||
+      rawOutcome === 'failed'
+        ? rawOutcome
+        : 'missed';
+    const rawDur = Number(parsed.duration_seconds);
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      call_id: parsed.call_id,
+      caller_id: parsed.caller_id,
+      callee_id: parsed.callee_id,
+      outcome,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+      duration_seconds:
+        Number.isFinite(rawDur) && rawDur >= 0 ? Math.floor(rawDur) : 0,
+      started_at:
+        typeof parsed.started_at === 'string' ? parsed.started_at : undefined,
+      answered_at:
+        typeof parsed.answered_at === 'string' ? parsed.answered_at : null,
+      ended_at: typeof parsed.ended_at === 'string' ? parsed.ended_at : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatCallHistoryDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function describeCallHistoryForUser(
+  data: CallHistoryEventData,
+  selfUserId: string
+): {
+  label: string;
+  durationLabel: string | null;
+  isMissed: boolean;
+  isOutgoing: boolean;
+  isRejected: boolean;
+  previewText: string;
+} {
+  const isOutgoing = data.caller_id === selfUserId;
+  if (data.outcome === 'completed') {
+    const dur = formatCallHistoryDuration(data.duration_seconds);
+    const label = isOutgoing ? 'Outgoing voice call' : 'Incoming voice call';
+    return {
+      label,
+      durationLabel: dur,
+      isMissed: false,
+      isOutgoing,
+      isRejected: false,
+      previewText: `📞 ${label} · ${dur}`,
+    };
+  }
+  if (data.outcome === 'rejected') {
+    const label = isOutgoing
+      ? data.reason === 'busy'
+        ? 'Call busy'
+        : 'Call declined'
+      : 'Declined voice call';
+    return {
+      label,
+      durationLabel: null,
+      isMissed: false,
+      isOutgoing,
+      isRejected: true,
+      previewText: `📞 ${label}`,
+    };
+  }
+  if (data.outcome === 'cancelled') {
+    if (isOutgoing) {
+      return {
+        label: 'Cancelled voice call',
+        durationLabel: null,
+        isMissed: false,
+        isOutgoing: true,
+        isRejected: false,
+        previewText: '📞 Cancelled voice call',
+      };
+    }
+    return {
+      label: 'Missed voice call',
+      durationLabel: null,
+      isMissed: true,
+      isOutgoing: false,
+      isRejected: false,
+      previewText: '📵 Missed voice call',
+    };
+  }
+  // 'missed' (ring timeout) or unanswered failure
+  if (isOutgoing) {
+    return {
+      label: 'No answer',
+      durationLabel: null,
+      isMissed: false,
+      isOutgoing: true,
+      isRejected: false,
+      previewText: '📞 No answer',
+    };
+  }
+  return {
+    label: 'Missed voice call',
+    durationLabel: null,
+    isMissed: true,
+    isOutgoing: false,
+    isRejected: false,
+    previewText: '📵 Missed voice call',
+  };
+}
+
+export function mergeMessagesChronologically(
   existing: ChatMessage[],
   incoming: ChatMessage[]
 ): ChatMessage[] {
   if (incoming.length === 0) return existing;
   const byId = new Map<string, ChatMessage>();
+  const callEventIdByClientKey = new Map<string, string>();
   for (const m of existing) {
     byId.set(m.id, m);
+    if (m.message_type === 'call_event' && m.client_msg_id) {
+      callEventIdByClientKey.set(m.client_msg_id, m.id);
+    }
   }
   for (const m of incoming) {
-    const prev = byId.get(m.id);
+    let targetId = m.id;
+    if (
+      m.message_type === 'call_event' &&
+      m.client_msg_id &&
+      callEventIdByClientKey.has(m.client_msg_id)
+    ) {
+      targetId = callEventIdByClientKey.get(m.client_msg_id)!;
+    }
+    const prev = byId.get(targetId);
     if (!prev) {
       byId.set(m.id, m);
+      if (m.message_type === 'call_event' && m.client_msg_id) {
+        callEventIdByClientKey.set(m.client_msg_id, m.id);
+      }
     } else {
       const isDeleted = Boolean(
         m.deleted_for_everyone || prev.deleted_for_everyone
       );
-      byId.set(m.id, {
+      byId.set(targetId, {
         ...prev,
         ...m,
+        id: targetId,
         seq_id:
           typeof m.seq_id === 'number'
             ? m.seq_id
@@ -1873,6 +2030,16 @@ export const App: React.FC = () => {
       onRemoteScreenStream: (stream) => {
         setRemoteCallScreenStream(stream);
       },
+      onCallHistoryMessage: (roomId, historyMsg) => {
+        updateRoomMessagesCache(roomId, (prev) =>
+          mergeMessagesChronologically(prev, [historyMsg])
+        );
+        setRooms((prevRooms) =>
+          prevRooms.map((r) =>
+            r.id === roomId ? { ...r, last_message: historyMsg } : r
+          )
+        );
+      },
       onFeedback: (msg) => {
         showFeedback(msg);
       },
@@ -1892,7 +2059,7 @@ export const App: React.FC = () => {
         callControllerRef.current = null;
       }
     };
-  }, [showFeedback]);
+  }, [showFeedback, updateRoomMessagesCache]);
 
   // Persistent authenticated /ws/user signaling connection for incoming calls across all screens
   useEffect(() => {
@@ -1977,6 +2144,7 @@ export const App: React.FC = () => {
             data.type === 'call_ice' ||
             data.type === 'call_screen_state' ||
             data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_screen_pause_state' ||
             data.type === 'call_ended'
           ) {
             void callControllerRef.current?.handleSignalingEvent(
@@ -3102,6 +3270,29 @@ export const App: React.FC = () => {
           continue;
         }
 
+        // 0b. Call history timeline entries (structured server metadata, never E2EE media)
+        if (m.message_type === 'call_event') {
+          const parsedCall = parseCallHistoryPayload(m.content);
+          if (parsedCall) {
+            const desc = describeCallHistoryForUser(parsedCall, currentUserId);
+            decryptedList.push({
+              ...m,
+              call_event_data: parsedCall,
+              decrypted_text: desc.previewText,
+              is_encrypted: false,
+              decryption_failed: false,
+            });
+          } else {
+            decryptedList.push({
+              ...m,
+              decrypted_text: '📞 Voice call',
+              is_encrypted: false,
+              decryption_failed: false,
+            });
+          }
+          continue;
+        }
+
         // 1. Check in-memory decrypted cache first (prevents re-running ratchet on metadata updates)
         const memKeyId = `${m.room_id}:${m.id}`;
         const parsedV2Header = isEncryptedEnvelopeV2(m.content)
@@ -3470,6 +3661,13 @@ export const App: React.FC = () => {
         const lastMsg = r.last_message;
         if (lastMsg.deleted_for_everyone) {
           updates[r.id] = 'This message was deleted';
+          continue;
+        }
+        if (lastMsg.message_type === 'call_event') {
+          const parsedCall = parseCallHistoryPayload(lastMsg.content);
+          updates[r.id] = parsedCall
+            ? describeCallHistoryForUser(parsedCall, currentUserId).previewText
+            : '📞 Voice call';
           continue;
         }
         if (!isEncryptedEnvelope(lastMsg.content)) {
@@ -3984,6 +4182,7 @@ export const App: React.FC = () => {
             data.type === 'call_ice' ||
             data.type === 'call_screen_state' ||
             data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_screen_pause_state' ||
             data.type === 'call_ended'
           ) {
             void callControllerRef.current?.handleSignalingEvent(
@@ -6255,6 +6454,79 @@ export const App: React.FC = () => {
                     </div>
                   )}
                   {messages.map((msg, idx) => {
+                    if (msg.message_type === 'call_event') {
+                      const callData =
+                        msg.call_event_data ||
+                        parseCallHistoryPayload(msg.content);
+                      const summary = callData
+                        ? describeCallHistoryForUser(callData, user.id)
+                        : {
+                            label: 'Voice call',
+                            durationLabel: null,
+                            isMissed: false,
+                            isOutgoing: msg.sender_id === user.id,
+                            isRejected: false,
+                            previewText: '📞 Voice call',
+                          };
+                      return (
+                        <div
+                          key={msg.id}
+                          data-testid="call-history-item"
+                          data-call-id={callData?.call_id || msg.id}
+                          data-call-outcome={callData?.outcome || 'unknown'}
+                          data-call-missed={summary.isMissed ? 'true' : 'false'}
+                          className="my-2 flex justify-center px-2"
+                        >
+                          <div
+                            className={`inline-flex max-w-[90%] items-center gap-2 rounded-2xl border px-3.5 py-1.5 text-xs shadow-sm ${
+                              summary.isMissed
+                                ? 'border-rose-500/30 bg-rose-500/12 text-rose-200'
+                                : summary.isRejected
+                                  ? 'border-amber-500/20 bg-amber-500/10 text-amber-100/90'
+                                  : 'border-white/[0.08] bg-[#141422]/90 text-zinc-200'
+                            }`}
+                          >
+                            {summary.isMissed ? (
+                              <PhoneMissed
+                                className="h-3.5 w-3.5 shrink-0 text-rose-400"
+                                aria-hidden="true"
+                              />
+                            ) : summary.isRejected ? (
+                              <PhoneOff
+                                className="h-3.5 w-3.5 shrink-0 text-amber-300"
+                                aria-hidden="true"
+                              />
+                            ) : summary.isOutgoing ? (
+                              <PhoneOutgoing
+                                className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <PhoneIncoming
+                                className="h-3.5 w-3.5 shrink-0 text-violet-300"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="font-medium">{summary.label}</span>
+                            {summary.durationLabel && (
+                              <span
+                                data-testid="call-history-duration"
+                                className="font-mono text-[11px] opacity-80"
+                              >
+                                · {summary.durationLabel}
+                              </span>
+                            )}
+                            <time
+                              dateTime={msg.created_at}
+                              className="text-[10px] opacity-65"
+                            >
+                              {formatTime(msg.created_at)}
+                            </time>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     const isMine = msg.sender_id === user.id;
                     const displayContent = msg.decrypted_text ?? msg.content;
                     const parentMsg = msg.reply_to_id
@@ -6269,6 +6541,7 @@ export const App: React.FC = () => {
                     const nextTimeMs = nextMsg ? Date.parse(nextMsg.created_at) : NaN;
                     const isSameSenderAsPrev = Boolean(
                       prevMsg &&
+                        prevMsg.message_type !== 'call_event' &&
                         prevMsg.sender_id === msg.sender_id &&
                         (!Number.isFinite(msgTimeMs) ||
                           !Number.isFinite(prevTimeMs) ||
@@ -6276,6 +6549,7 @@ export const App: React.FC = () => {
                     );
                     const isSameSenderAsNext = Boolean(
                       nextMsg &&
+                        nextMsg.message_type !== 'call_event' &&
                         nextMsg.sender_id === msg.sender_id &&
                         (!Number.isFinite(msgTimeMs) ||
                           !Number.isFinite(nextTimeMs) ||
@@ -7905,6 +8179,9 @@ export const App: React.FC = () => {
           } else {
             void callControllerRef.current?.startScreenShare();
           }
+        }}
+        onToggleRemoteScreenPause={() => {
+          callControllerRef.current?.toggleRemoteScreenPause();
         }}
         onToggleMinimize={(minimized) => {
           callControllerRef.current?.setMinimized(minimized);
