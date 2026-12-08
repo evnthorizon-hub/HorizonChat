@@ -75,9 +75,30 @@
 
 @layer components {
   .header-icon-btn,
-  .composer-icon-btn {
+  .composer-icon-btn,
+  .hc-msg-action-btn {
     min-block-size: var(--target-size);
     min-inline-size: var(--target-size);
+  }
+
+  .hc-msg-bubble {
+    -webkit-touch-callout: none;
+    transition:
+      box-shadow 140ms ease,
+      filter 140ms ease,
+      background-color 140ms ease;
+  }
+
+  .hc-voice-play-btn {
+    position: relative;
+  }
+
+  @media (pointer: coarse) {
+    .hc-voice-play-btn::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+    }
   }
 }
 
@@ -121,38 +142,40 @@
 }
 
 .safe-chat-messages {
-  padding-block: 1rem;
-  padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
-  padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+  padding-block: 0.625rem;
+  padding-inline-start: max(0.625rem, calc(var(--hc-safe-left) + 0.5rem));
+  padding-inline-end: max(0.625rem, calc(var(--hc-safe-right) + 0.5rem));
+  overscroll-behavior: contain;
 }
 
 @media (min-width: 640px) {
   .safe-chat-messages {
-    padding-inline-start: max(1.5rem, calc(var(--hc-safe-left) + 1rem));
-    padding-inline-end: max(1.5rem, calc(var(--hc-safe-right) + 1rem));
+    padding-block: 0.875rem;
+    padding-inline-start: max(1.25rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1.25rem, calc(var(--hc-safe-right) + 1rem));
   }
 }
 
 .safe-bottom-bar {
-  padding-block-start: 0.5rem;
-  padding-block-end: calc(var(--hc-safe-bottom) + 0.5rem);
+  padding-block-start: 0.375rem;
+  padding-block-end: calc(var(--hc-safe-bottom) + 0.375rem);
   padding-inline-start: max(0.5rem, calc(var(--hc-safe-left) + 0.5rem));
   padding-inline-end: max(0.5rem, calc(var(--hc-safe-right) + 0.5rem));
 }
 
 @media (min-width: 380px) {
   .safe-bottom-bar {
-    padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
-    padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+    padding-inline-start: max(0.625rem, calc(var(--hc-safe-left) + 0.625rem));
+    padding-inline-end: max(0.625rem, calc(var(--hc-safe-right) + 0.625rem));
   }
 }
 
 @media (min-width: 640px) {
   .safe-bottom-bar {
-    padding-block-start: 0.75rem;
-    padding-block-end: calc(var(--hc-safe-bottom) + 0.75rem);
-    padding-inline-start: max(1.25rem, calc(var(--hc-safe-left) + 1rem));
-    padding-inline-end: max(1.25rem, calc(var(--hc-safe-right) + 1rem));
+    padding-block-start: 0.5rem;
+    padding-block-end: calc(var(--hc-safe-bottom) + 0.5rem);
+    padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 1rem));
   }
 }
 
@@ -463,4 +486,216 @@ dialog::backdrop {
   --epr-emoji-size: 26px;
   --epr-emoji-padding: 5px;
   --epr-horizontal-padding: 6px;
+}
+
+/* Approved "Singularity Ignition" startup animation (GPU-composited, zero artificial delay) */
+@keyframes hcBhStarIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+}
+
+@keyframes hcBhStarDrift {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes hcBhHaloGather {
+  0% {
+    opacity: 0;
+    transform: scale(1.32);
+  }
+  100% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+}
+
+@keyframes hcBhHaloPulse {
+  0%,
+  100% {
+    opacity: 0.84;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes hcBhCoreAppear {
+  0% {
+    opacity: 0;
+    transform: scale(0.68);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes hcBhArchDraw {
+  0% {
+    stroke-dashoffset: 110;
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes hcBhDiskSweep {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.16);
+  }
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes hcBhSpecularGlide {
+  0% {
+    stroke-dashoffset: 50;
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.95;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0.92;
+  }
+}
+
+@keyframes hcBhPhotonBreath {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 8px rgba(167, 139, 250, 0.35));
+  }
+  50% {
+    filter: drop-shadow(0 0 16px rgba(196, 181, 253, 0.65));
+  }
+}
+
+@keyframes hcBhTitleEmerge {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+    letter-spacing: 0.08em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    letter-spacing: -0.01em;
+  }
+}
+
+@keyframes hcBhSubEmerge {
+  0% {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hc-splash-screen {
+  transition:
+    opacity 280ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 280ms cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: opacity, transform;
+}
+
+.hc-splash-exiting {
+  opacity: 0;
+  transform: scale(1.06);
+}
+
+.hc-bh-star-1 {
+  animation:
+    hcBhStarIn 420ms ease-out 30ms both,
+    hcBhStarDrift 2.6s ease-in-out 500ms infinite;
+}
+
+.hc-bh-star-2 {
+  animation:
+    hcBhStarIn 460ms ease-out 110ms both,
+    hcBhStarDrift 3.1s ease-in-out 600ms infinite;
+}
+
+.hc-bh-star-3 {
+  animation:
+    hcBhStarIn 480ms ease-out 180ms both,
+    hcBhStarDrift 2.4s ease-in-out 680ms infinite;
+}
+
+.hc-bh-halo {
+  transform-origin: 180px 285px;
+  animation:
+    hcBhHaloGather 640ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both,
+    hcBhHaloPulse 2.6s ease-in-out 720ms infinite;
+}
+
+.hc-bh-assembly {
+  transform-origin: 60px 60px;
+  animation:
+    hcBhCoreAppear 560ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both,
+    hcBhPhotonBreath 2.6s ease-in-out 720ms infinite;
+}
+
+.hc-bh-arch-top {
+  stroke-dasharray: 110;
+  animation: hcBhArchDraw 560ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
+}
+
+.hc-bh-arch-bot {
+  stroke-dasharray: 110;
+  animation: hcBhArchDraw 520ms cubic-bezier(0.22, 1, 0.36, 1) 250ms both;
+}
+
+.hc-bh-disk-group {
+  transform-origin: 60px 63px;
+  animation: hcBhDiskSweep 580ms cubic-bezier(0.22, 1, 0.36, 1) 220ms both;
+}
+
+.hc-bh-specular {
+  stroke-dasharray: 50;
+  animation: hcBhSpecularGlide 480ms cubic-bezier(0.22, 1, 0.36, 1) 360ms both;
+}
+
+.hc-bh-title {
+  animation: hcBhTitleEmerge 500ms cubic-bezier(0.22, 1, 0.36, 1) 460ms both;
+}
+
+.hc-bh-sub {
+  animation: hcBhSubEmerge 440ms cubic-bezier(0.22, 1, 0.36, 1) 560ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hc-splash-screen,
+  .hc-splash-screen * {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
 }

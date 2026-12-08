@@ -65,6 +65,8 @@ export function clearStoredAccessKey(): void {
   }
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 12_000;
+
 export function isAccessKeyRequiredError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   if ((err as { accessKeyRequired?: boolean }).accessKeyRequired === true) {
@@ -73,6 +75,32 @@ export function isAccessKeyRequiredError(err: unknown): boolean {
   const msg =
     err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return msg.includes('server access key required');
+}
+
+export function isApiTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { isTimeout?: boolean }).isTimeout === true;
+}
+
+export function isNetworkOrTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const typed = err as {
+    isTimeout?: boolean;
+    isNetworkError?: boolean;
+    status?: number;
+    name?: string;
+  };
+  if (typed.isTimeout || typed.isNetworkError) return true;
+  if (typeof typed.status === 'number' && typed.status >= 500) return true;
+  const msg =
+    err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('timed out') ||
+    msg.includes('unable to reach the horizonchat server')
+  );
 }
 
 export function getStoredToken(): string | null {
@@ -257,13 +285,15 @@ export function removePersistedRoomSnapshot(
 
 async function apiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } =
+    options;
   const token = getStoredToken();
   const accessKey = getStoredAccessKey();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> | undefined),
+    ...(fetchOptions.headers as Record<string, string> | undefined),
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -272,55 +302,149 @@ async function apiRequest<T>(
     headers['X-Horizon-Access-Key'] = accessKey;
   }
 
-  const response = await fetch(resolveApiUrl(path), {
-    ...options,
-    headers,
-  });
-
-  if (!response.ok) {
-    let errorDetail = `Request failed (${response.status})`;
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const createTimeoutError = () => {
+    const timeoutErr = new Error(
+      'Request timed out while contacting the HorizonChat server. Check your connection and try again.'
+    ) as Error & { isTimeout?: boolean; isNetworkError?: boolean };
+    timeoutErr.name = 'TimeoutError';
+    timeoutErr.isTimeout = true;
+    return timeoutErr;
+  };
+  const onCallerAbort = () => {
     try {
-      const errJson = await response.json();
-      if (typeof errJson.detail === 'string') {
-        errorDetail = errJson.detail;
-      } else if (Array.isArray(errJson.detail) && errJson.detail[0]?.msg) {
-        errorDetail = errJson.detail[0].msg;
-      }
+      controller?.abort();
     } catch {
-      // keep default message
+      // ignore
     }
-    const err = new Error(errorDetail) as Error & {
-      status?: number;
-      accessKeyRequired?: boolean;
-    };
-    err.status = response.status;
-    if (
-      response.status === 403 &&
-      (response.headers?.get?.('X-Horizon-Access-Key-Required') === 'true' ||
-        errorDetail.toLowerCase().includes('server access key required'))
-    ) {
-      err.accessKeyRequired = true;
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      onCallerAbort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    throw err;
   }
 
-  const contentType = response.headers?.get?.('content-type') || '';
-  if (contentType.toLowerCase().includes('text/html')) {
-    throw new Error(
-      'Unable to reach the HorizonChat server. Ensure the backend relay is running and configured.'
-    );
+  let timeoutPromise: Promise<never> | null = null;
+  if (timeoutMs > 0) {
+    timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        try {
+          controller?.abort();
+        } catch {
+          // ignore
+        }
+        reject(createTimeoutError());
+      }, timeoutMs);
+    });
+    timeoutPromise.catch(() => {});
   }
+
+  const raceWithTimeout = <R,>(promise: Promise<R>): Promise<R> => {
+    if (!timeoutPromise) return promise;
+    promise.catch(() => {});
+    return Promise.race([promise, timeoutPromise]);
+  };
 
   try {
-    return (await response.json()) as T;
-  } catch {
-    throw new Error(
-      'Unable to reach the HorizonChat server. Received an invalid API response.'
-    );
+    let response: Response;
+    try {
+      response = await raceWithTimeout(
+        fetch(resolveApiUrl(path), {
+          ...fetchOptions,
+          headers,
+          ...(controller ? { signal: controller.signal } : {}),
+        })
+      );
+    } catch (rawErr) {
+      if (timedOut) {
+        throw createTimeoutError();
+      }
+      if (rawErr instanceof Error) {
+        const netErr = rawErr as Error & { isNetworkError?: boolean };
+        if (netErr.name !== 'AbortError') {
+          netErr.isNetworkError = true;
+        }
+        throw netErr;
+      }
+      const wrapped = new Error(
+        'Unable to reach the HorizonChat server. Check your connection and try again.'
+      ) as Error & { isNetworkError?: boolean };
+      wrapped.isNetworkError = true;
+      throw wrapped;
+    }
+
+    if (!response.ok) {
+      let errorDetail = `Request failed (${response.status})`;
+      try {
+        const errJson = await raceWithTimeout(response.json());
+        if (typeof errJson.detail === 'string') {
+          errorDetail = errJson.detail;
+        } else if (Array.isArray(errJson.detail) && errJson.detail[0]?.msg) {
+          errorDetail = errJson.detail[0].msg;
+        }
+      } catch (bodyErr) {
+        if (timedOut || isApiTimeoutError(bodyErr)) {
+          throw createTimeoutError();
+        }
+        // keep default message
+      }
+      const err = new Error(errorDetail) as Error & {
+        status?: number;
+        accessKeyRequired?: boolean;
+      };
+      err.status = response.status;
+      if (
+        response.status === 403 &&
+        (response.headers?.get?.('X-Horizon-Access-Key-Required') === 'true' ||
+          errorDetail.toLowerCase().includes('server access key required'))
+      ) {
+        err.accessKeyRequired = true;
+      }
+      throw err;
+    }
+
+    const contentType = response.headers?.get?.('content-type') || '';
+    if (contentType.toLowerCase().includes('text/html')) {
+      throw new Error(
+        'Unable to reach the HorizonChat server. Ensure the backend relay is running and configured.'
+      );
+    }
+
+    try {
+      return (await raceWithTimeout(response.json())) as T;
+    } catch (bodyErr) {
+      if (timedOut || isApiTimeoutError(bodyErr)) {
+        throw createTimeoutError();
+      }
+      if (
+        bodyErr instanceof Error &&
+        bodyErr.name === 'AbortError' &&
+        callerSignal?.aborted
+      ) {
+        throw bodyErr;
+      }
+      throw new Error(
+        'Unable to reach the HorizonChat server. Received an invalid API response.'
+      );
+    }
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
 }
 
-export async function initOrRestoreSession(publicKey?: string): Promise<{
+export async function initOrRestoreSession(
+  publicKey?: string,
+  options?: { timeoutMs?: number }
+): Promise<{
   user: UserProfile;
   session_token: string;
 }> {
@@ -334,6 +458,9 @@ export async function initOrRestoreSession(publicKey?: string): Promise<{
     }>('/api/session', {
       method: 'POST',
       body: JSON.stringify(publicKey ? { public_key: publicKey } : {}),
+      ...(typeof options?.timeoutMs === 'number'
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
     });
     if (data.session_token) {
       setStoredToken(data.session_token);
@@ -469,16 +596,22 @@ export async function unregisterWebPushSubscription(): Promise<{
 }
 
 export async function registerPublicKey(
-  public_key: string
+  public_key: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{ user: UserProfile }> {
   return apiRequest<{ user: UserProfile }>('/api/session/public-key', {
     method: 'PUT',
     body: JSON.stringify({ public_key }),
+    signal: options?.signal,
+    ...(typeof options?.timeoutMs === 'number'
+      ? { timeoutMs: options.timeoutMs }
+      : {}),
   });
 }
 
 export async function uploadPreKeyBundle(
-  payload: PreKeyBundleUploadPayload
+  payload: PreKeyBundleUploadPayload,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{
   user: UserProfile;
   remaining_opks: number;
@@ -493,6 +626,10 @@ export async function uploadPreKeyBundle(
   }>('/api/session/prekey-bundle', {
     method: 'PUT',
     body: JSON.stringify(payload),
+    signal: options?.signal,
+    ...(typeof options?.timeoutMs === 'number'
+      ? { timeoutMs: options.timeoutMs }
+      : {}),
   });
 }
 
@@ -735,8 +872,16 @@ export async function updateProfile(
   });
 }
 
-export async function fetchRooms(): Promise<{ rooms: Room[] }> {
-  return apiRequest<{ rooms: Room[] }>('/api/rooms');
+export async function fetchRooms(options?: {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<{ rooms: Room[] }> {
+  return apiRequest<{ rooms: Room[] }>('/api/rooms', {
+    signal: options?.signal,
+    ...(typeof options?.timeoutMs === 'number'
+      ? { timeoutMs: options.timeoutMs }
+      : {}),
+  });
 }
 
 export async function createRoom(name?: string): Promise<{ room: Room }> {
@@ -747,11 +892,16 @@ export async function createRoom(name?: string): Promise<{ room: Room }> {
 }
 
 export async function joinRoomByCode(
-  invite_code: string
+  invite_code: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{ room: Room; newly_joined: boolean }> {
   return apiRequest<{ room: Room; newly_joined: boolean }>('/api/rooms/join', {
     method: 'POST',
     body: JSON.stringify({ invite_code }),
+    signal: options?.signal,
+    ...(typeof options?.timeoutMs === 'number'
+      ? { timeoutMs: options.timeoutMs }
+      : {}),
   });
 }
 

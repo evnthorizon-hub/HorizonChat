@@ -22,7 +22,6 @@ import {
   Play,
   Plus,
   QrCode,
-  Radio,
   Reply,
   SendHorizontal,
   ShieldAlert,
@@ -58,6 +57,7 @@ import {
   initDeviceLink,
   initOrRestoreSession,
   isAccessKeyRequiredError,
+  isNetworkOrTimeoutError,
   joinRoomByCode,
   loadPersistedActiveRoomId,
   loadPersistedRoomMessages,
@@ -84,6 +84,7 @@ import {
   WebPushSubscriptionPayload,
 } from './api';
 import { AvatarBadge } from './avatars';
+import { HorizonLogoMark, HorizonStartupSplash } from './components/HorizonBrand';
 import {
   CachedDecryptedMessageV2,
   ContentTypeV2,
@@ -121,6 +122,7 @@ import {
   isEncryptedEnvelope,
   isEncryptedEnvelopeV1,
   isEncryptedEnvelopeV2,
+  isSignalStorageError,
   isValidImageMagicBytes,
   normalizeSupportedAudioMime,
   parseDecryptedGifPayload,
@@ -242,6 +244,19 @@ function formatDuration(sec: number): string {
 interface VoiceMessagePlayerProps {
   voice: DecryptedVoiceData;
   isMine: boolean;
+}
+
+const LONG_PRESS_DURATION_MS = 480;
+const LONG_PRESS_MOVE_THRESHOLD_PX = 10;
+const MESSAGE_GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+function isInteractiveMessageChild(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      'button, a, audio, video, input, textarea, [role="button"]'
+    )
+  );
 }
 
 const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
@@ -372,9 +387,9 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     <div
       data-testid="voice-message-player"
       data-audio-mime={resolvedMime}
-      className="flex w-full min-w-[160px] max-w-[260px] flex-col gap-1.5 py-1"
+      className="flex w-full min-w-[164px] max-w-[236px] flex-col gap-1 py-0.5"
     >
-      <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
         <audio
           ref={audioRef}
           src={voice.audioUrl}
@@ -392,23 +407,23 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
           onClick={togglePlay}
           data-testid="voice-play-btn"
           aria-label={playing ? 'Pause voice message' : 'Play voice message'}
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+          className={`hc-voice-play-btn flex h-8 w-8 shrink-0 touch-manipulation items-center justify-center rounded-full transition sm:h-9 sm:w-9 ${
             isMine
               ? 'bg-white/20 text-white hover:bg-white/30'
               : 'bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
           }`}
         >
           {playing ? (
-            <Pause className="h-4 w-4" />
+            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
           ) : (
-            <Play className="h-4 w-4 translate-x-0.5" />
+            <Play className="h-3.5 w-3.5 translate-x-0.5" aria-hidden="true" />
           )}
         </button>
 
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div
             data-testid="voice-waveform"
-            className="flex h-6 min-w-0 items-center gap-[2px] overflow-hidden sm:gap-[3px]"
+            className="flex h-5 min-w-0 items-center gap-[2px] overflow-hidden"
           >
             {bars.map((peak, idx) => {
               const barRatio = idx / bars.length;
@@ -417,7 +432,7 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
                 <span
                   key={idx}
                   style={{ height: `${Math.max(20, Math.round(peak * 100))}%` }}
-                  className={`min-w-[2px] max-w-[4px] flex-1 rounded-full transition-all duration-100 ${
+                  className={`min-w-[2px] max-w-[3.5px] flex-1 rounded-full transition-all duration-100 ${
                     active
                       ? isMine
                         ? 'bg-white'
@@ -430,13 +445,13 @@ const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
               );
             })}
           </div>
-          <div className="flex items-center justify-between gap-2 text-[10px] font-medium opacity-80">
+          <div className="flex items-center justify-between gap-2 text-[10px] leading-none font-medium tabular-nums opacity-80">
             <span data-testid="voice-duration" className="font-mono">
               {playing
                 ? `${formatDuration(currentTime)} / ${formatDuration(voice.duration)}`
                 : formatDuration(voice.duration)}
             </span>
-            <span className="shrink-0">Voice Note</span>
+            <span className="shrink-0 text-[9.5px] opacity-85">Voice</span>
           </div>
         </div>
       </div>
@@ -469,7 +484,23 @@ export const App: React.FC = () => {
   const [e2eeError, setE2eeError] = useState<string | null>(null);
   const [roomPreviewMap, setRoomPreviewMap] = useState<Record<string, string>>({});
   const [loadingInit, setLoadingInit] = useState(true);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const prevLoadingInitRef = useRef(true);
   const [initError, setInitError] = useState<string | null>(null);
+  const [initErrorCategory, setInitErrorCategory] = useState<
+    'storage' | 'network' | 'unknown' | null
+  >(null);
+  const [initDiagnostics, setInitDiagnostics] = useState<
+    Array<{
+      stage: string;
+      status: 'ok' | 'error';
+      durationMs: number;
+      errorCode?: string;
+    }>
+  >([]);
+  const [initStageLabel, setInitStageLabel] = useState<string>(
+    'Initializing anonymous identity & local E2EE keys…'
+  );
   const [accessKeyRequired, setAccessKeyRequired] = useState(false);
   const [accessKeyInput, setAccessKeyInput] = useState<string>(
     () => getStoredAccessKey() || ''
@@ -515,6 +546,7 @@ export const App: React.FC = () => {
     message: ChatMessage;
     x: number;
     y: number;
+    panel: 'actions' | 'react' | 'more';
   } | null>(null);
   const [pendingDeleteEveryoneMsg, setPendingDeleteEveryoneMsg] =
     useState<ChatMessage | null>(null);
@@ -573,9 +605,6 @@ export const App: React.FC = () => {
     []
   );
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
-  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(
-    null
-  );
   const [uploadingImage, setUploadingImage] = useState(false);
 
   // Phase 3: Emoji, GIF, Sticker & Voice Recorder states
@@ -615,6 +644,7 @@ export const App: React.FC = () => {
   const messageContextAnchorRef = useRef<HTMLSpanElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredAtRef = useRef<number>(0);
   const feedbackTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -754,13 +784,27 @@ export const App: React.FC = () => {
   }, [cancelLongPress]);
 
   const openMessageContextMenu = useCallback(
-    (msg: ChatMessage, clientX: number, clientY: number) => {
+    (
+      msg: ChatMessage,
+      clientX: number,
+      clientY: number,
+      initialPanel: 'actions' | 'react' | 'more' = 'actions'
+    ) => {
       cancelLongPress();
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
       const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-      const clampedX = Math.max(8, Math.min(clientX, Math.max(8, vw - 232)));
-      const clampedY = Math.max(8, Math.min(clientY, Math.max(8, vh - 160)));
-      setMessageContextMenu({ message: msg, x: clampedX, y: clampedY });
+      const clampedX = Math.max(8, Math.min(clientX, Math.max(8, vw - 252)));
+      const clampedY = Math.max(8, Math.min(clientY, Math.max(8, vh - 196)));
+      const resolvedPanel =
+        msg.deleted_for_everyone && initialPanel === 'actions'
+          ? 'more'
+          : initialPanel;
+      setMessageContextMenu({
+        message: msg,
+        x: clampedX,
+        y: clampedY,
+        panel: resolvedPanel,
+      });
 
       const anchor = messageContextAnchorRef.current;
       const pop = messageContextPopoverRef.current;
@@ -807,6 +851,7 @@ export const App: React.FC = () => {
     if (pop && typeof pop.showPopover === 'function') return;
 
     const onOutside = (e: PointerEvent) => {
+      if (Date.now() - longPressTriggeredAtRef.current < 350) return;
       const target = e.target as Node | null;
       if (!target) return;
       if (pop?.contains(target)) return;
@@ -883,7 +928,6 @@ export const App: React.FC = () => {
   );
 
   const closeTransientOverlays = useCallback(() => {
-    setReactionPickerMsgId(null);
     setComposerPopover(null);
     closeOverflowPopover();
     closeAttachmentPopover();
@@ -1197,10 +1241,6 @@ export const App: React.FC = () => {
       closeAttachmentPopover();
       return;
     }
-    if (reactionPickerMsgId) {
-      setReactionPickerMsgId(null);
-      return;
-    }
     if (composerPopover) {
       setComposerPopover(null);
       return;
@@ -1264,7 +1304,6 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setReplyingTo(null);
-    setReactionPickerMsgId(null);
     setComposerPopover(null);
     if (!isApplyingPopstateRef.current) {
       setDetailsModalOpen(false);
@@ -1674,7 +1713,9 @@ export const App: React.FC = () => {
       }
 
       setReplyingTo((prev) => (prev?.id === messageId ? null : prev));
-      setReactionPickerMsgId((prev) => (prev === messageId ? null : prev));
+      setMessageContextMenu((prev) =>
+        prev?.message.id === messageId ? null : prev
+      );
     },
     [user, rooms, updateRoomMessagesCache, reconcileServerRooms]
   );
@@ -2105,10 +2146,106 @@ export const App: React.FC = () => {
   // Initialize anonymous session + E2EE keypair + Signal v2 PreKey bundle + load rooms + process ?join=CODE
   useEffect(() => {
     let mounted = true;
+    const bootstrapController =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const stageLog: Array<{
+      stage: string;
+      status: 'ok' | 'error';
+      durationMs: number;
+      errorCode?: string;
+    }> = [];
+    let lastFailedStage: string | null = null;
+
+    const sanitizeStageErrorCode = (err: unknown): string => {
+      if (isSignalStorageError(err)) return err.code;
+      if (isAccessKeyRequiredError(err)) return 'access_key_required';
+      if (err && typeof err === 'object') {
+        const typed = err as { status?: number; isTimeout?: boolean; name?: string };
+        if (typed.isTimeout) return 'timeout';
+        if (typeof typed.status === 'number') return `http_${typed.status}`;
+        if (
+          typeof typed.name === 'string' &&
+          /^[A-Za-z0-9_.-]{1,40}$/.test(typed.name)
+        ) {
+          return typed.name;
+        }
+      }
+      return 'error';
+    };
+
+    const runInitStage = async <T,>(
+      stage: string,
+      fn: (signal?: AbortSignal) => Promise<T>,
+      timeoutMs: number
+    ): Promise<T> => {
+      const startedAt = Date.now();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const stageController =
+        typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const onBootstrapAbort = () => {
+        try {
+          stageController?.abort();
+        } catch {
+          // ignore
+        }
+      };
+      if (bootstrapController?.signal) {
+        if (bootstrapController.signal.aborted) {
+          onBootstrapAbort();
+        } else {
+          bootstrapController.signal.addEventListener('abort', onBootstrapAbort, {
+            once: true,
+          });
+        }
+      }
+      try {
+        const result = await Promise.race([
+          fn(stageController?.signal),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              try {
+                stageController?.abort();
+              } catch {
+                // ignore
+              }
+              const timeoutErr = new Error(
+                `Initialization stage "${stage}" timed out after ${timeoutMs}ms.`
+              ) as Error & { isTimeout?: boolean; stage?: string };
+              timeoutErr.name = 'InitStageTimeoutError';
+              timeoutErr.isTimeout = true;
+              timeoutErr.stage = stage;
+              reject(timeoutErr);
+            }, timeoutMs);
+          }),
+        ]);
+        const durationMs = Date.now() - startedAt;
+        stageLog.push({ stage, status: 'ok', durationMs });
+        console.info(`[HorizonChat:init] stage=${stage} status=ok durationMs=${durationMs}`);
+        return result;
+      } catch (stageErr) {
+        const durationMs = Date.now() - startedAt;
+        const errorCode = sanitizeStageErrorCode(stageErr);
+        lastFailedStage = stage;
+        stageLog.push({ stage, status: 'error', durationMs, errorCode });
+        console.warn(
+          `[HorizonChat:init] stage=${stage} status=error durationMs=${durationMs} code=${errorCode}`
+        );
+        throw stageErr;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (bootstrapController?.signal) {
+          bootstrapController.signal.removeEventListener('abort', onBootstrapAbort);
+        }
+      }
+    };
+
     async function bootstrap() {
       try {
         setLoadingInit(true);
         setInitError(null);
+        setInitErrorCategory(null);
+        setInitDiagnostics([]);
+        setInitStageLabel('Initializing anonymous identity & local E2EE keys…');
         try {
           if (
             typeof navigator !== 'undefined' &&
@@ -2120,14 +2257,29 @@ export const App: React.FC = () => {
         } catch {
           // Ignore if StorageManager API is restricted or unavailable
         }
-        const sessionData = await initOrRestoreSession();
+        const sessionData = await runInitStage(
+          'session_restore',
+          () => initOrRestoreSession(),
+          15_000
+        );
         if (!mounted) return;
         setAccessKeyRequired(false);
         setAccessKeyError(null);
         let currentUser = sessionData.user;
 
-        const keys = await getOrCreateDeviceKeyPair(currentUser.id);
-        const fp = await computePublicKeyFingerprint(keys.publicKeyBase64);
+        const { keys, fp } = await runInitStage(
+          'device_keypair',
+          async (signal) => {
+            const loadedKeys = await getOrCreateDeviceKeyPair(currentUser.id, {
+              signal,
+            });
+            const loadedFp = await computePublicKeyFingerprint(
+              loadedKeys.publicKeyBase64
+            );
+            return { keys: loadedKeys, fp: loadedFp };
+          },
+          10_000
+        );
         if (!mounted) return;
         setDeviceKeys(keys);
         setOwnFingerprint(fp);
@@ -2137,37 +2289,44 @@ export const App: React.FC = () => {
           ((currentUser.device_id || 1) === 1 &&
             currentUser.public_key !== keys.publicKeyBase64)
         ) {
-          const updatedKeyRes = await registerPublicKey(keys.publicKeyBase64);
+          const updatedKeyRes = await runInitStage(
+            'register_public_key',
+            (signal) => registerPublicKey(keys.publicKeyBase64, { signal }),
+            15_000
+          );
           if (!mounted) return;
           currentUser = { ...currentUser, ...updatedKeyRes.user };
         }
 
-        // Initialize or load E2EE v2 Signal Identity & PreKey bundle
-        try {
-          const { identity, uploadPayload } = await initOrLoadSignalBundle(
-            currentUser.id,
-            {
+        // Initialize or load E2EE v2 Signal Identity & PreKey bundle (never silently swallow IndexedDB/storage failures)
+        const { identity, uploadPayload } = await runInitStage(
+          'signal_v2_init',
+          (signal) =>
+            initOrLoadSignalBundle(currentUser.id, {
               deviceId: currentUser.device_id || 1,
               serverIdentityKey: currentUser.identity_key,
               serverDeviceIdentityKey: currentUser.device_identity_key,
               deviceCertificate: currentUser.device_certificate,
+              signal,
+            }),
+          15_000
+        );
+        if (!mounted) return;
+        setSignalIdentity(identity);
+
+        if (uploadPayload) {
+          try {
+            const bundleRes = await runInitStage(
+              'prekey_bundle_upload',
+              (signal) => uploadPreKeyBundle(uploadPayload, { signal }),
+              15_000
+            );
+            if (mounted && bundleRes?.user) {
+              currentUser = { ...currentUser, ...bundleRes.user };
             }
-          );
-          if (mounted) {
-            setSignalIdentity(identity);
+          } catch {
+            // Non-fatal if test mock or server has v2 disabled; local v2 identity stays intact
           }
-          if (uploadPayload) {
-            try {
-              const bundleRes = await uploadPreKeyBundle(uploadPayload);
-              if (mounted && bundleRes?.user) {
-                currentUser = { ...currentUser, ...bundleRes.user };
-              }
-            } catch {
-              // Ignore if test mock or server has v2 disabled
-            }
-          }
-        } catch {
-          // Non-fatal in legacy test mocks
         }
 
         if (!mounted) return;
@@ -2186,7 +2345,11 @@ export const App: React.FC = () => {
         }
 
         try {
-          const roomListRes = await fetchRooms();
+          const roomListRes = await runInitStage(
+            'load_rooms',
+            (signal) => fetchRooms({ signal }),
+            15_000
+          );
           if (!mounted) return;
           if (Array.isArray(roomListRes?.rooms)) {
             const serverIds = new Set(roomListRes.rooms.map((r) => r.id));
@@ -2213,7 +2376,11 @@ export const App: React.FC = () => {
         const urlRoomId = parseRoomIdFromLocation();
         if (joinParam && joinParam.trim()) {
           try {
-            const joinRes = await joinRoomByCode(joinParam.trim());
+            const joinRes = await runInitStage(
+              'join_from_link',
+              (signal) => joinRoomByCode(joinParam.trim(), { signal }),
+              15_000
+            );
             if (!mounted) return;
             const joined = joinRes.room;
             currentRooms = [
@@ -2263,8 +2430,12 @@ export const App: React.FC = () => {
             replaceNavState('home', null, null);
           }
         }
+        if (mounted) {
+          setInitDiagnostics([...stageLog]);
+        }
       } catch (err) {
         if (mounted) {
+          setInitDiagnostics([...stageLog]);
           if (isAccessKeyRequiredError(err)) {
             const hadStoredKey = Boolean(getStoredAccessKey());
             clearStoredAccessKey();
@@ -2275,33 +2446,56 @@ export const App: React.FC = () => {
                 : null
             );
             setInitError(null);
+            setInitErrorCategory(null);
+          } else if (
+            isSignalStorageError(err) ||
+            lastFailedStage === 'signal_v2_init' ||
+            lastFailedStage === 'device_keypair'
+          ) {
+            // Local storage / IndexedDB / WebCrypto failure: surface actionable error without clearing keys
+            setInitErrorCategory('storage');
+            setInitError(
+              err instanceof Error
+                ? err.message
+                : 'Failed to open local E2EE key storage. Your existing identity and chats were preserved.'
+            );
           } else {
             // Offline / transient network recovery: restore cached session & conversations without wiping chat history
             const cachedUser = loadPersistedUserSnapshot();
             if (cachedUser) {
               try {
-                const keys = await getOrCreateDeviceKeyPair(cachedUser.id);
-                const fp = await computePublicKeyFingerprint(
-                  keys.publicKeyBase64
+                const { keys, fp, identity } = await runInitStage(
+                  'offline_recovery',
+                  async (signal) => {
+                    const loadedKeys = await getOrCreateDeviceKeyPair(
+                      cachedUser.id,
+                      { signal }
+                    );
+                    const loadedFp = await computePublicKeyFingerprint(
+                      loadedKeys.publicKeyBase64
+                    );
+                    const loadedBundle = await initOrLoadSignalBundle(
+                      cachedUser.id,
+                      {
+                        deviceId: cachedUser.device_id || 1,
+                        serverIdentityKey: cachedUser.identity_key,
+                        serverDeviceIdentityKey: cachedUser.device_identity_key,
+                        deviceCertificate: cachedUser.device_certificate,
+                        signal,
+                      }
+                    );
+                    return {
+                      keys: loadedKeys,
+                      fp: loadedFp,
+                      identity: loadedBundle.identity,
+                    };
+                  },
+                  15_000
                 );
                 if (!mounted) return;
                 setDeviceKeys(keys);
                 setOwnFingerprint(fp);
-                try {
-                  const { identity } = await initOrLoadSignalBundle(
-                    cachedUser.id,
-                    {
-                      deviceId: cachedUser.device_id || 1,
-                      serverIdentityKey: cachedUser.identity_key,
-                      serverDeviceIdentityKey: cachedUser.device_identity_key,
-                      deviceCertificate: cachedUser.device_certificate,
-                    }
-                  );
-                  if (mounted) setSignalIdentity(identity);
-                } catch {
-                  // Non-fatal in offline mode
-                }
-                if (!mounted) return;
+                setSignalIdentity(identity);
                 isOfflineHydratedRef.current = true;
                 setUser(cachedUser);
                 if (cachedUser.devices) {
@@ -2343,11 +2537,22 @@ export const App: React.FC = () => {
                   'Offline — showing saved conversations. Will sync when reconnected.'
                 );
                 setInitError(null);
+                setInitErrorCategory(null);
+                setInitDiagnostics([...stageLog]);
                 return;
-              } catch {
-                // Fall through to standard init error
+              } catch (offlineErr) {
+                setInitDiagnostics([...stageLog]);
+                if (isSignalStorageError(offlineErr)) {
+                  setInitErrorCategory('storage');
+                  setInitError(offlineErr.message);
+                  return;
+                }
+                // Fall through to standard connection error
               }
             }
+            setInitErrorCategory(
+              isNetworkOrTimeoutError(err) ? 'network' : 'unknown'
+            );
             setInitError(
               err instanceof Error
                 ? err.message
@@ -2364,6 +2569,11 @@ export const App: React.FC = () => {
     bootstrap();
     return () => {
       mounted = false;
+      try {
+        bootstrapController?.abort();
+      } catch {
+        // ignore
+      }
     };
   }, [bootstrapAttempt]);
 
@@ -4623,7 +4833,7 @@ export const App: React.FC = () => {
 
   const handleToggleReaction = async (messageId: string, emoji: string) => {
     if (!activeRoomId) return;
-    setReactionPickerMsgId(null);
+    closeMessageContextMenu();
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
@@ -4891,17 +5101,38 @@ export const App: React.FC = () => {
     setBootstrapAttempt((prev) => prev + 1);
   };
 
+  // Seamless zero-delay splash exit transition once real app initialization finishes
+  useEffect(() => {
+    const wasLoading = prevLoadingInitRef.current;
+    prevLoadingInitRef.current = loadingInit;
+    if (loadingInit) {
+      setSplashExiting(false);
+      return;
+    }
+    if (!wasLoading) return;
+    if (accessKeyRequired || initError || !user) {
+      setSplashExiting(false);
+      return;
+    }
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) {
+      setSplashExiting(false);
+      return;
+    }
+    setSplashExiting(true);
+    const exitTimer = window.setTimeout(() => {
+      setSplashExiting(false);
+    }, 290);
+    return () => {
+      clearTimeout(exitTimer);
+    };
+  }, [loadingInit, accessKeyRequired, initError, user]);
+
   if (loadingInit) {
-    return (
-      <div className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200">
-        <div className="flex flex-col items-center gap-3 text-center">
-          <div className="h-8 w-8 animate-spin rounded-full border-2 border-violet-500 border-t-transparent" />
-          <p className="text-xs font-medium text-zinc-400">
-            Initializing anonymous identity &amp; local E2EE keys…
-          </p>
-        </div>
-      </div>
-    );
+    return <HorizonStartupSplash statusLabel={initStageLabel} exiting={false} />;
   }
 
   if (accessKeyRequired) {
@@ -5011,22 +5242,60 @@ export const App: React.FC = () => {
   }
 
   if (initError || !user) {
+    const isStorageFailure = initErrorCategory === 'storage';
     return (
-      <div className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200">
+      <div
+        data-testid="init-error-screen"
+        data-error-category={initErrorCategory || 'network'}
+        className="safe-viewport-pad flex min-h-dvh w-full max-w-full items-center justify-center bg-[#09090f] text-zinc-200"
+      >
         <div className="w-full max-w-md rounded-2xl border border-white/[0.08] bg-[#11111b] p-5 text-center shadow-2xl sm:p-6">
           <h1 className="text-base font-semibold text-white">
-            Connection Unavailable
+            {isStorageFailure
+              ? 'Local Key Storage Error'
+              : 'Connection Unavailable'}
           </h1>
-          <p className="mt-2 break-words text-xs text-zinc-400">
+          <p
+            data-testid="init-error-message"
+            className="mt-2 break-words text-xs text-zinc-400"
+          >
             {initError || 'Could not reach the HorizonChat server.'}
           </p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="mt-4 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500"
-          >
-            Retry Connection
-          </button>
+          {isStorageFailure && (
+            <p className="mt-2 text-[11px] text-zinc-500">
+              Your existing local identity and encrypted chats were not cleared. Retry or close background app windows and try again.
+            </p>
+          )}
+          {initDiagnostics.length > 0 && (
+            <div
+              data-testid="init-diagnostics"
+              className="mt-3 rounded-xl border border-white/[0.06] bg-black/30 px-3 py-2 text-left font-mono text-[10px] text-zinc-400"
+            >
+              {initDiagnostics.map((entry, idx) => (
+                <div key={`${entry.stage}-${idx}`} className="truncate">
+                  {entry.stage}: {entry.status}
+                  {entry.errorCode ? ` (${entry.errorCode})` : ''} • {entry.durationMs}ms
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="mt-4 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              data-testid="retry-init-btn"
+              onClick={() => setBootstrapAttempt((prev) => prev + 1)}
+              className="rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500"
+            >
+              {isStorageFailure ? 'Retry Startup' : 'Retry Connection'}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-xl border border-white/[0.09] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white"
+            >
+              Reload App
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -5046,6 +5315,9 @@ export const App: React.FC = () => {
 
   return (
     <div className="relative flex h-dvh w-full max-w-full overflow-hidden bg-[#09090f] text-zinc-100">
+      {splashExiting && (
+        <HorizonStartupSplash statusLabel={initStageLabel} exiting={true} />
+      )}
       {/* Left Sidebar */}
       <aside
         className={`relative z-10 h-full w-full min-w-0 max-w-full flex-col overflow-x-hidden border-r border-white/[0.07] bg-[#0d0d16] md:w-80 md:shrink-0 lg:w-88 ${
@@ -5062,11 +5334,11 @@ export const App: React.FC = () => {
             title="Home — All conversations"
             className="inline-flex min-h-10 min-w-0 items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500"
           >
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-600 text-white shadow-sm shadow-violet-950/50">
-              <Radio className="h-4 w-4" aria-hidden="true" />
+            <div className="h-8 w-8 shrink-0 overflow-hidden rounded-[10px] shadow-sm shadow-violet-950/50 ring-1 ring-violet-300/20">
+              <HorizonLogoMark className="h-full w-full" />
             </div>
             <span className="truncate text-base font-semibold leading-none tracking-tight text-white">
-              Horizon<span className="text-violet-400">Chat</span>
+              Horizon<span className="text-violet-300">Chat</span>
             </span>
           </button>
         </header>
@@ -5313,8 +5585,8 @@ export const App: React.FC = () => {
       >
         {!activeRoom ? (
           <div className="flex flex-1 flex-col items-center justify-center p-6 text-center sm:p-8">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#131320] text-violet-400">
-              <Radio className="h-6 w-6" />
+            <div className="h-14 w-14 overflow-hidden rounded-2xl border border-white/[0.1] shadow-lg shadow-violet-950/40">
+              <HorizonLogoMark className="h-full w-full" />
             </div>
             <h1 className="mt-4 text-xl font-semibold tracking-tight text-white">
               HorizonChat
@@ -5579,6 +5851,7 @@ export const App: React.FC = () => {
               role="log"
               aria-live="polite"
               aria-label="Conversation messages"
+              onScroll={cancelLongPress}
               className="safe-chat-messages min-w-0 flex-1 overflow-x-hidden overflow-y-auto"
             >
               {/* Warning Banner if Peer's Public Key Changed */}
@@ -5687,15 +5960,15 @@ export const App: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3" data-testid="message-list">
+                <div className="flex flex-col" data-testid="message-list">
                   {hasMoreMessagesByRoom[activeRoom.id] && (
-                    <div className="flex justify-center pb-1">
+                    <div className="flex justify-center pb-2">
                       <button
                         type="button"
                         disabled={loadingOlderMessages}
                         onClick={handleLoadOlderMessages}
                         data-testid="load-older-messages-btn"
-                        className="rounded-xl border border-white/[0.08] bg-[#131320] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
+                        className="rounded-xl border border-white/[0.08] bg-[#131320] px-3 py-1 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
                       >
                         {loadingOlderMessages
                           ? 'Loading earlier messages…'
@@ -5703,12 +5976,40 @@ export const App: React.FC = () => {
                       </button>
                     </div>
                   )}
-                  {messages.map((msg) => {
+                  {messages.map((msg, idx) => {
                     const isMine = msg.sender_id === user.id;
                     const displayContent = msg.decrypted_text ?? msg.content;
                     const parentMsg = msg.reply_to_id
                       ? messageById.get(msg.reply_to_id) || null
                       : null;
+
+                    const prevMsg = idx > 0 ? messages[idx - 1] : null;
+                    const nextMsg =
+                      idx < messages.length - 1 ? messages[idx + 1] : null;
+                    const msgTimeMs = Date.parse(msg.created_at);
+                    const prevTimeMs = prevMsg ? Date.parse(prevMsg.created_at) : NaN;
+                    const nextTimeMs = nextMsg ? Date.parse(nextMsg.created_at) : NaN;
+                    const isSameSenderAsPrev = Boolean(
+                      prevMsg &&
+                        prevMsg.sender_id === msg.sender_id &&
+                        (!Number.isFinite(msgTimeMs) ||
+                          !Number.isFinite(prevTimeMs) ||
+                          Math.abs(msgTimeMs - prevTimeMs) < MESSAGE_GROUP_WINDOW_MS)
+                    );
+                    const isSameSenderAsNext = Boolean(
+                      nextMsg &&
+                        nextMsg.sender_id === msg.sender_id &&
+                        (!Number.isFinite(msgTimeMs) ||
+                          !Number.isFinite(nextTimeMs) ||
+                          Math.abs(nextTimeMs - msgTimeMs) < MESSAGE_GROUP_WINDOW_MS)
+                    );
+                    const prevHadReactions = Boolean(
+                      prevMsg && (prevMsg.reactions?.length || 0) > 0
+                    );
+                    const showIncomingAvatar = !isMine && !isSameSenderAsNext;
+                    const showIncomingSenderName =
+                      !isMine && !msg.deleted_for_everyone && !isSameSenderAsPrev;
+                    const isSelected = messageContextMenu?.message.id === msg.id;
 
                     const reactionGroups = new Map<
                       string,
@@ -5733,45 +6034,208 @@ export const App: React.FC = () => {
                           ? 'delivered'
                           : 'sent';
                     const isDeletedForEveryone = Boolean(msg.deleted_for_everyone);
+                    const hasTextBody = Boolean(
+                      !isDeletedForEveryone &&
+                        ((!msg.message_type || msg.message_type === 'text') ||
+                          (msg.message_type === 'image' && displayContent) ||
+                          msg.decryption_failed)
+                    );
+                    const isInlineMetaText = Boolean(
+                      hasTextBody &&
+                        !msg.decryption_failed &&
+                        (!msg.message_type || msg.message_type === 'text')
+                    );
+                    const isMediaOnly = Boolean(
+                      !isDeletedForEveryone &&
+                        !msg.decryption_failed &&
+                        !msg.reply_to_id &&
+                        ((msg.message_type === 'image' &&
+                          Boolean(msg.decrypted_image_url) &&
+                          !displayContent) ||
+                          (msg.message_type === 'gif' && Boolean(msg.decrypted_gif)))
+                    );
+                    const isSticker = Boolean(
+                      !isDeletedForEveryone &&
+                        !msg.decryption_failed &&
+                        msg.message_type === 'sticker' &&
+                        Boolean(msg.decrypted_sticker)
+                    );
+
+                    const bubbleRadiusClass = isMine
+                      ? isSameSenderAsPrev && isSameSenderAsNext
+                        ? 'rounded-[18px] rounded-r-[6px]'
+                        : isSameSenderAsPrev
+                          ? 'rounded-[18px] rounded-tr-[6px] rounded-br-[5px]'
+                          : isSameSenderAsNext
+                            ? 'rounded-[18px] rounded-br-[6px]'
+                            : 'rounded-[18px] rounded-br-[5px]'
+                      : isSameSenderAsPrev && isSameSenderAsNext
+                        ? 'rounded-[18px] rounded-l-[6px]'
+                        : isSameSenderAsPrev
+                          ? 'rounded-[18px] rounded-tl-[6px] rounded-bl-[5px]'
+                          : isSameSenderAsNext
+                            ? 'rounded-[18px] rounded-bl-[6px]'
+                            : 'rounded-[18px] rounded-bl-[5px]';
+
+                    const bubblePadClass = isMediaOnly
+                      ? 'p-1.5'
+                      : isSticker
+                        ? 'px-2 py-1.5'
+                        : 'px-2.5 py-1.5 sm:px-3 sm:py-1.5';
+
+                    const rowSpacingClass =
+                      idx === 0
+                        ? ''
+                        : isSameSenderAsPrev
+                          ? prevHadReactions
+                            ? 'mt-1.5'
+                            : 'mt-0.5'
+                          : 'mt-2.5';
+
+                    const metaEl = (
+                      <div
+                        className={`flex shrink-0 items-center justify-end gap-1 text-right text-[10px] leading-none tabular-nums select-none ${
+                          isInlineMetaText ? 'ml-auto pt-0.5' : 'mt-1'
+                        } ${
+                          isMediaOnly ? 'px-1 pb-0.5' : ''
+                        } ${
+                          isDeletedForEveryone
+                            ? 'text-zinc-500'
+                            : isMine
+                              ? 'text-violet-100/80'
+                              : 'text-zinc-400'
+                        }`}
+                      >
+                        {msg.is_encrypted &&
+                          !msg.decryption_failed &&
+                          !isDeletedForEveryone && (
+                            <Lock
+                              className="h-2.5 w-2.5 shrink-0 opacity-70"
+                              aria-label="End-to-end encrypted"
+                            />
+                          )}
+                        <span>{formatTime(msg.created_at)}</span>
+                        {isMine && !isDeletedForEveryone && (
+                          <span
+                            data-testid="message-receipt"
+                            data-receipt={receiptStatus}
+                            className="inline-flex shrink-0 items-center"
+                            title={
+                              receiptStatus === 'read'
+                                ? 'Read'
+                                : receiptStatus === 'delivered'
+                                  ? 'Delivered'
+                                  : 'Sent'
+                            }
+                            aria-label={
+                              receiptStatus === 'read'
+                                ? 'Read'
+                                : receiptStatus === 'delivered'
+                                  ? 'Delivered'
+                                  : 'Sent'
+                            }
+                          >
+                            {receiptStatus === 'read' ? (
+                              <CheckCheck
+                                className="h-3.5 w-3.5 text-cyan-200"
+                                aria-hidden="true"
+                              />
+                            ) : receiptStatus === 'delivered' ? (
+                              <CheckCheck
+                                className="h-3.5 w-3.5 text-violet-100/90"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Check
+                                className="h-3 w-3 text-violet-100/70"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="sr-only">
+                              {receiptStatus === 'read'
+                                ? 'Read'
+                                : receiptStatus === 'delivered'
+                                  ? 'Delivered'
+                                  : 'Sent'}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    );
 
                     return (
                       <div
                         key={msg.id}
                         data-testid="message-item"
                         data-message-id={msg.id}
-                        className={`group flex flex-col ${
+                        data-selected={isSelected ? 'true' : 'false'}
+                        data-grouped={isSameSenderAsPrev ? 'true' : 'false'}
+                        className={`group flex flex-col ${rowSpacingClass} ${
                           isMine ? 'items-end' : 'items-start'
                         }`}
                       >
                         <div
-                          className={`flex max-w-full min-w-0 items-end gap-1.5 sm:max-w-[78%] sm:gap-2 ${
+                          className={`flex max-w-[85%] min-w-0 items-end gap-1.5 sm:max-w-[74%] lg:max-w-[66%] ${
                             isMine ? 'flex-row-reverse' : 'flex-row'
                           }`}
                         >
-                          {!isMine && (
-                            <AvatarBadge
-                              avatar={msg.sender_avatar}
-                              name={msg.sender_name}
-                              size="sm"
-                            />
-                          )}
+                          {!isMine &&
+                            (showIncomingAvatar ? (
+                              <AvatarBadge
+                                avatar={msg.sender_avatar}
+                                name={msg.sender_name}
+                                size="sm"
+                              />
+                            ) : (
+                              <div className="w-7 shrink-0" aria-hidden="true" />
+                            ))}
 
                           <div
+                            data-testid="message-bubble"
                             onContextMenu={(e) => {
+                              const activeSel =
+                                typeof window !== 'undefined'
+                                  ? window.getSelection()?.toString().trim()
+                                  : '';
+                              if (activeSel) return;
                               e.preventDefault();
-                              openMessageContextMenu(msg, e.clientX, e.clientY);
+                              openMessageContextMenu(
+                                msg,
+                                e.clientX,
+                                e.clientY,
+                                'actions'
+                              );
+                            }}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'ContextMenu' ||
+                                (e.shiftKey && e.key === 'F10')
+                              ) {
+                                e.preventDefault();
+                                const rect =
+                                  e.currentTarget.getBoundingClientRect();
+                                openMessageContextMenu(
+                                  msg,
+                                  rect.left + rect.width / 2,
+                                  rect.bottom + 4,
+                                  'actions'
+                                );
+                              }
                             }}
                             onPointerDown={(e) => {
+                              if (e.isPrimary === false) {
+                                cancelLongPress();
+                                return;
+                              }
+                              if (isInteractiveMessageChild(e.target)) {
+                                return;
+                              }
                               if (
                                 e.pointerType === 'touch' ||
                                 e.pointerType === 'pen'
                               ) {
                                 const startX = e.clientX;
                                 const startY = e.clientY;
-                                longPressOriginRef.current = {
-                                  x: startX,
-                                  y: startY,
-                                };
                                 cancelLongPress();
                                 longPressOriginRef.current = {
                                   x: startX,
@@ -5779,9 +6243,25 @@ export const App: React.FC = () => {
                                 };
                                 longPressTimerRef.current = window.setTimeout(
                                   () => {
-                                    openMessageContextMenu(msg, startX, startY);
+                                    longPressTriggeredAtRef.current = Date.now();
+                                    try {
+                                      if (
+                                        typeof navigator !== 'undefined' &&
+                                        typeof navigator.vibrate === 'function'
+                                      ) {
+                                        navigator.vibrate(12);
+                                      }
+                                    } catch {
+                                      // Ignore unsupported haptic API
+                                    }
+                                    openMessageContextMenu(
+                                      msg,
+                                      startX,
+                                      startY,
+                                      'actions'
+                                    );
                                   },
-                                  450
+                                  LONG_PRESS_DURATION_MS
                                 );
                               }
                             }}
@@ -5792,289 +6272,191 @@ export const App: React.FC = () => {
                                 Math.hypot(
                                   e.clientX - origin.x,
                                   e.clientY - origin.y
-                                ) > 10
+                                ) > LONG_PRESS_MOVE_THRESHOLD_PX
                               ) {
                                 cancelLongPress();
                               }
                             }}
                             onPointerUp={cancelLongPress}
                             onPointerCancel={cancelLongPress}
-                            className={`relative min-w-0 max-w-full rounded-2xl px-3 py-2 shadow-sm sm:px-3.5 sm:py-2.5 ${
+                            onPointerLeave={cancelLongPress}
+                            onClick={(e) => {
+                              if (
+                                Date.now() - longPressTriggeredAtRef.current <
+                                400
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                              }
+                            }}
+                            className={`hc-msg-bubble relative w-fit min-w-0 max-w-full shadow-sm ${bubbleRadiusClass} ${bubblePadClass} ${
                               isDeletedForEveryone
                                 ? 'border border-white/[0.08] bg-[#12121e] text-zinc-400'
                                 : msg.decryption_failed
                                   ? 'border border-amber-500/40 bg-amber-950/30 text-amber-200'
                                   : isMine
-                                    ? 'rounded-br-sm bg-violet-600 text-white'
-                                    : 'rounded-bl-sm border border-white/[0.07] bg-[#141422] text-zinc-100'
+                                    ? 'bg-violet-600 text-white'
+                                    : 'border border-white/[0.07] bg-[#141422] text-zinc-100'
+                            } ${
+                              isSelected
+                                ? 'ring-2 ring-violet-400/90 shadow-[0_0_0_3px_rgba(139,92,246,0.22)] brightness-110'
+                                : ''
                             }`}
                           >
-                            {!isMine && !isDeletedForEveryone && (
-                              <div className="mb-0.5 text-[11px] font-medium text-violet-300">
+                            {showIncomingSenderName && (
+                              <div className="mb-0.5 text-[11px] font-medium leading-tight text-violet-300">
                                 {msg.sender_name}
                               </div>
                             )}
 
                             {isDeletedForEveryone ? (
-                              <div
-                                data-testid="deleted-message-placeholder"
-                                className="flex items-center gap-2 text-xs italic text-zinc-400"
-                              >
-                                <Ban
-                                  className="h-3.5 w-3.5 shrink-0 text-zinc-500"
-                                  aria-hidden="true"
-                                />
-                                <span>This message was deleted</span>
+                              <div className="flex flex-wrap items-end gap-x-2 gap-y-0.5">
+                                <div
+                                  data-testid="deleted-message-placeholder"
+                                  className="flex items-center gap-1.5 text-xs italic text-zinc-400"
+                                >
+                                  <Ban
+                                    className="h-3.5 w-3.5 shrink-0 text-zinc-500"
+                                    aria-hidden="true"
+                                  />
+                                  <span>This message was deleted</span>
+                                </div>
+                                {metaEl}
                               </div>
                             ) : (
                               <>
-                            {/* Quoted Reply Preview */}
-                            {msg.reply_to_id && (
-                              <div
-                                data-testid="message-reply-quote"
-                                className={`mb-2 rounded-lg border-l-2 px-2.5 py-1 text-xs ${
-                                  isMine
-                                    ? 'border-white/60 bg-black/20 text-violet-100'
-                                    : 'border-violet-400 bg-[#0b0b13] text-zinc-300'
-                                }`}
-                              >
-                                {parentMsg && !parentMsg.deleted_for_everyone ? (
-                                  <>
-                                    <div className="text-[10px] font-semibold opacity-90">
-                                      {parentMsg.sender_name}
-                                    </div>
-                                    <div className="truncate opacity-80">
-                                      {parentMsg.message_type === 'image'
-                                        ? parentMsg.decrypted_text
-                                          ? `📷 ${parentMsg.decrypted_text}`
-                                          : '📷 Encrypted image'
-                                        : parentMsg.decrypted_text ||
-                                          '🔒 Encrypted message'}
-                                    </div>
-                                  </>
-                                ) : (
-                                  <span className="italic opacity-75">
-                                    {parentMsg?.deleted_for_everyone
-                                      ? 'This message was deleted'
-                                      : 'Original message deleted'}
-                                  </span>
+                                {/* Quoted Reply Preview */}
+                                {msg.reply_to_id && (
+                                  <div
+                                    data-testid="message-reply-quote"
+                                    className={`mb-1.5 rounded-lg border-l-2 px-2 py-1 text-[11px] leading-snug ${
+                                      isMine
+                                        ? 'border-white/60 bg-black/20 text-violet-100'
+                                        : 'border-violet-400 bg-[#0b0b13] text-zinc-300'
+                                    }`}
+                                  >
+                                    {parentMsg && !parentMsg.deleted_for_everyone ? (
+                                      <>
+                                        <div className="text-[10px] font-semibold leading-tight opacity-90">
+                                          {parentMsg.sender_name}
+                                        </div>
+                                        <div className="truncate opacity-80">
+                                          {parentMsg.message_type === 'image'
+                                            ? parentMsg.decrypted_text
+                                              ? `📷 ${parentMsg.decrypted_text}`
+                                              : '📷 Encrypted image'
+                                            : parentMsg.decrypted_text ||
+                                              '🔒 Encrypted message'}
+                                        </div>
+                                      </>
+                                    ) : (
+                                      <span className="italic opacity-75">
+                                        {parentMsg?.deleted_for_everyone
+                                          ? 'This message was deleted'
+                                          : 'Original message deleted'}
+                                      </span>
+                                    )}
+                                  </div>
                                 )}
-                              </div>
-                            )}
 
-                            {/* Decrypted Image Attachment */}
-                            {msg.message_type === 'image' &&
-                              msg.decrypted_image_url &&
-                              !msg.decryption_failed && (
-                                <div className="mb-1.5 overflow-hidden rounded-xl border border-white/10 bg-black/20">
-                                  <img
-                                    src={msg.decrypted_image_url}
-                                    alt={displayContent || 'Encrypted shared image'}
-                                    data-testid="message-image"
-                                    className="max-h-64 w-auto max-w-full object-contain"
-                                  />
-                                </div>
-                              )}
-
-                            {/* Decrypted Voice Message Player */}
-                            {msg.message_type === 'voice' &&
-                              msg.decrypted_voice &&
-                              !msg.decryption_failed && (
-                                <VoiceMessagePlayer
-                                  voice={msg.decrypted_voice}
-                                  isMine={isMine}
-                                />
-                              )}
-
-                            {/* Decrypted GIF Attachment */}
-                            {msg.message_type === 'gif' &&
-                              msg.decrypted_gif &&
-                              !msg.decryption_failed && (
-                                <div className="mb-1 overflow-hidden rounded-xl border border-white/10 bg-black/20 p-1">
-                                  <img
-                                    src={msg.decrypted_gif.gifUrl}
-                                    alt={msg.decrypted_gif.title}
-                                    loading="lazy"
-                                    decoding="async"
-                                    referrerPolicy="no-referrer"
-                                    crossOrigin="anonymous"
-                                    data-testid="message-gif"
-                                    className="max-h-52 w-auto max-w-full rounded-lg object-contain sm:max-w-[240px]"
-                                  />
-                                  <span className="mt-1 block truncate text-[10px] opacity-80">
-                                    GIF • {msg.decrypted_gif.title}
-                                  </span>
-                                </div>
-                              )}
-
-                            {/* Decrypted Animated or 3D Sticker */}
-                            {msg.message_type === 'sticker' &&
-                              msg.decrypted_sticker &&
-                              !msg.decryption_failed && (
-                                <div className="mb-1 flex flex-col items-center p-1">
-                                  <img
-                                    src={msg.decrypted_sticker.svgDataUrl}
-                                    alt={msg.decrypted_sticker.label}
-                                    loading="lazy"
-                                    decoding="async"
-                                    data-testid="message-sticker"
-                                    className="h-32 w-32 object-contain drop-shadow-[0_4px_12px_rgba(0,0,0,0.35)]"
-                                  />
-                                  <span className="mt-1 text-[10px] opacity-80">
-                                    {msg.decrypted_sticker.label}
-                                  </span>
-                                </div>
-                              )}
-
-                            {/* Text or Caption or Error */}
-                            {((!msg.message_type || msg.message_type === 'text') ||
-                              (msg.message_type === 'image' && displayContent) ||
-                              msg.decryption_failed) && (
-                              <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-relaxed">
-                                {displayContent}
-                              </p>
-                            )}
-                              </>
-                            )}
-
-                            {/* Timestamp, Lock & Delivery/Read Receipt */}
-                            <div
-                              className={`mt-1 flex items-center justify-end gap-1.5 text-right text-[10px] ${
-                                isDeletedForEveryone
-                                  ? 'text-zinc-500'
-                                  : isMine
-                                    ? 'text-violet-100/80'
-                                    : 'text-zinc-400'
-                              }`}
-                            >
-                              {msg.is_encrypted &&
-                                !msg.decryption_failed &&
-                                !isDeletedForEveryone && (
-                                  <Lock
-                                    className="h-2.5 w-2.5 opacity-70"
-                                    aria-label="End-to-end encrypted"
-                                  />
-                                )}
-                              <span>{formatTime(msg.created_at)}</span>
-                              {isMine && !isDeletedForEveryone && (
-                                <span
-                                  data-testid="message-receipt"
-                                  data-receipt={receiptStatus}
-                                  className="inline-flex items-center gap-0.5"
-                                  title={
-                                    receiptStatus === 'read'
-                                      ? 'Read'
-                                      : receiptStatus === 'delivered'
-                                        ? 'Delivered'
-                                        : 'Sent'
-                                  }
-                                >
-                                  {receiptStatus === 'read' ? (
-                                    <>
-                                      <CheckCheck className="h-3.5 w-3.5 text-cyan-200" />
-                                      <span className="text-[9px] font-medium text-cyan-100">
-                                        Read
-                                      </span>
-                                    </>
-                                  ) : receiptStatus === 'delivered' ? (
-                                    <>
-                                      <CheckCheck className="h-3.5 w-3.5 text-violet-100" />
-                                      <span className="text-[9px] text-violet-100/90">
-                                        Delivered
-                                      </span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Check className="h-3 w-3 text-violet-100/70" />
-                                      <span className="text-[9px] text-violet-100/70">
-                                        Sent
-                                      </span>
-                                    </>
+                                {/* Decrypted Image Attachment */}
+                                {msg.message_type === 'image' &&
+                                  msg.decrypted_image_url &&
+                                  !msg.decryption_failed && (
+                                    <div
+                                      className={`overflow-hidden rounded-[12px] border border-white/10 bg-black/20 ${
+                                        displayContent ? 'mb-1' : ''
+                                      }`}
+                                    >
+                                      <img
+                                        src={msg.decrypted_image_url}
+                                        alt={displayContent || 'Encrypted shared image'}
+                                        data-testid="message-image"
+                                        className="max-h-60 w-auto max-w-full object-contain"
+                                      />
+                                    </div>
                                   )}
-                                </span>
-                              )}
-                            </div>
-                          </div>
 
-                          {/* Message Action Controls (Reply, React, Context Menu) */}
-                          <div className="flex shrink-0 flex-col items-center gap-1 self-center opacity-80 transition group-hover:opacity-100 min-[420px]:flex-row">
-                            {!isDeletedForEveryone && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => setReplyingTo(msg)}
-                                  data-testid="reply-message-btn"
-                                  aria-label="Reply to message"
-                                  title="Reply"
-                                  className="rounded-lg border border-white/[0.07] bg-[#131320] p-1.5 text-zinc-400 transition hover:border-white/[0.15] hover:text-white"
-                                >
-                                  <Reply className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setReactionPickerMsgId((prev) =>
-                                      prev === msg.id ? null : msg.id
-                                    )
-                                  }
-                                  data-testid="react-message-btn"
-                                  aria-label="Add emoji reaction"
-                                  title="React"
-                                  className="rounded-lg border border-white/[0.07] bg-[#131320] p-1.5 text-zinc-400 transition hover:border-white/[0.15] hover:text-white"
-                                >
-                                  <SmilePlus className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
+                                {/* Decrypted Voice Message Player */}
+                                {msg.message_type === 'voice' &&
+                                  msg.decrypted_voice &&
+                                  !msg.decryption_failed && (
+                                    <VoiceMessagePlayer
+                                      voice={msg.decrypted_voice}
+                                      isMine={isMine}
+                                    />
+                                  )}
+
+                                {/* Decrypted GIF Attachment */}
+                                {msg.message_type === 'gif' &&
+                                  msg.decrypted_gif &&
+                                  !msg.decryption_failed && (
+                                    <div className="overflow-hidden rounded-[12px] border border-white/10 bg-black/20 p-0.5">
+                                      <img
+                                        src={msg.decrypted_gif.gifUrl}
+                                        alt={msg.decrypted_gif.title}
+                                        loading="lazy"
+                                        decoding="async"
+                                        referrerPolicy="no-referrer"
+                                        crossOrigin="anonymous"
+                                        data-testid="message-gif"
+                                        className="max-h-48 w-auto max-w-full rounded-[10px] object-contain sm:max-w-[232px]"
+                                      />
+                                      <span className="mt-0.5 block truncate px-1 text-[10px] leading-tight opacity-75">
+                                        GIF • {msg.decrypted_gif.title}
+                                      </span>
+                                    </div>
+                                  )}
+
+                                {/* Decrypted Animated or 3D Sticker */}
+                                {msg.message_type === 'sticker' &&
+                                  msg.decrypted_sticker &&
+                                  !msg.decryption_failed && (
+                                    <div className="flex flex-col items-center p-0.5">
+                                      <img
+                                        src={msg.decrypted_sticker.svgDataUrl}
+                                        alt={msg.decrypted_sticker.label}
+                                        loading="lazy"
+                                        decoding="async"
+                                        data-testid="message-sticker"
+                                        className="h-28 w-28 object-contain drop-shadow-[0_4px_12px_rgba(0,0,0,0.35)] sm:h-32 sm:w-32"
+                                      />
+                                      <span className="mt-0.5 text-[10px] leading-tight opacity-80">
+                                        {msg.decrypted_sticker.label}
+                                      </span>
+                                    </div>
+                                  )}
+
+                                {/* Text or Caption or Error (with inline meta wrap for compact text bubbles) */}
+                                {isInlineMetaText ? (
+                                  <div className="flex flex-wrap items-end gap-x-2 gap-y-0.5">
+                                    <p className="min-w-0 max-w-full whitespace-pre-wrap break-words select-text text-[13.5px] leading-[1.38] sm:text-sm sm:leading-[1.42]">
+                                      {displayContent}
+                                    </p>
+                                    {metaEl}
+                                  </div>
+                                ) : (
+                                  <>
+                                    {hasTextBody && (
+                                      <p className="min-w-0 max-w-full whitespace-pre-wrap break-words select-text text-[13.5px] leading-[1.38] sm:text-sm sm:leading-[1.42]">
+                                        {displayContent}
+                                      </p>
+                                    )}
+                                    {metaEl}
+                                  </>
+                                )}
                               </>
                             )}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                const rect =
-                                  e.currentTarget.getBoundingClientRect();
-                                openMessageContextMenu(
-                                  msg,
-                                  rect.left,
-                                  rect.bottom + 4
-                                );
-                              }}
-                              data-testid="message-menu-btn"
-                              aria-label="Message options"
-                              title="Message options"
-                              className="rounded-lg border border-white/[0.07] bg-[#131320] p-1.5 text-zinc-400 transition hover:border-white/[0.15] hover:text-white"
-                            >
-                              <EllipsisVertical
-                                className="h-3.5 w-3.5"
-                                aria-hidden="true"
-                              />
-                            </button>
                           </div>
                         </div>
-
-                        {/* Emoji Picker Popover for Message Reaction */}
-                        {reactionPickerMsgId === msg.id && (
-                          <div
-                            data-testid="reaction-picker"
-                            className="mt-1.5 flex max-w-full flex-wrap items-center justify-center gap-1 rounded-2xl border border-white/[0.1] bg-[#161625] px-2.5 py-1 shadow-xl sm:rounded-full"
-                          >
-                            {REACTION_EMOJIS.map((emoji) => (
-                              <button
-                                key={emoji}
-                                type="button"
-                                onClick={() => handleToggleReaction(msg.id, emoji)}
-                                data-testid={`reaction-option-${emoji}`}
-                                className="rounded-full p-1 text-sm transition hover:scale-125 hover:bg-white/[0.08]"
-                              >
-                                {emoji}
-                              </button>
-                            ))}
-                          </div>
-                        )}
 
                         {/* Active Emoji Reaction Pills */}
                         {reactionGroups.size > 0 && (
                           <div
                             data-testid="message-reactions-bar"
-                            className="mt-1 flex flex-wrap items-center gap-1"
+                            className={`mt-0.5 flex flex-wrap items-center gap-1 ${
+                              isMine ? '' : 'pl-8'
+                            }`}
                           >
                             {Array.from(reactionGroups.entries()).map(
                               ([emoji, info]) => (
@@ -6084,7 +6466,7 @@ export const App: React.FC = () => {
                                   onClick={() => handleToggleReaction(msg.id, emoji)}
                                   data-testid="reaction-pill"
                                   title={info.names.join(', ')}
-                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs transition ${
+                                  className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] leading-none transition ${
                                     info.reactedByMe
                                       ? 'border-violet-500/50 bg-violet-500/20 text-violet-100'
                                       : 'border-white/[0.08] bg-[#131320] text-zinc-300 hover:border-white/[0.16]'
@@ -6143,14 +6525,14 @@ export const App: React.FC = () => {
               {replyingTo && (
                 <div
                   data-testid="reply-composer-banner"
-                  className="mb-2.5 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#131320] px-3.5 py-2 text-xs"
+                  className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#131320] px-2.5 py-1.5 text-xs"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 font-medium text-violet-300">
-                      <Reply className="h-3 w-3" />
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-violet-300">
+                      <Reply className="h-3 w-3" aria-hidden="true" />
                       <span>Replying to {replyingTo.sender_name}</span>
                     </div>
-                    <div className="truncate text-zinc-400">
+                    <div className="truncate text-[11px] text-zinc-400">
                       {replyingTo.message_type === 'image'
                         ? replyingTo.decrypted_text
                           ? `📷 ${replyingTo.decrypted_text}`
@@ -6165,7 +6547,7 @@ export const App: React.FC = () => {
                     aria-label="Cancel reply"
                     className="shrink-0 rounded-lg p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-white"
                   >
-                    <X className="h-4 w-4" />
+                    <X className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </div>
               )}
@@ -6174,7 +6556,7 @@ export const App: React.FC = () => {
               {isRecordingVoice && (
                 <div
                   data-testid="voice-recording-bar"
-                  className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-950/25 px-3.5 py-2.5 text-xs"
+                  className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-950/25 px-3 py-2 text-xs"
                 >
                   <div className="flex items-center gap-2">
                     <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
@@ -6912,14 +7294,15 @@ export const App: React.FC = () => {
           </div>
         </div>
       </dialog>
-      {/* Invisible anchor & Message Context Menu Popover (exactly 2 deletion options) */}
+      {/* Invisible anchor & Contextual Long-Press / Right-Click Message Action Popover */}
       <span ref={messageContextAnchorRef} className="menu-anchor" aria-hidden="true" />
       <div
         ref={messageContextPopoverRef}
         id={messageContextPopoverId}
         popover="auto"
         data-open={messageContextMenu ? 'true' : 'false'}
-        data-testid="message-context-menu"
+        data-testid="message-action-menu"
+        aria-label="Message actions"
         onToggle={(e) => {
           const nextOpen =
             (
@@ -6931,60 +7314,177 @@ export const App: React.FC = () => {
             setMessageContextMenu(null);
           }
         }}
-        className="message-context-popover z-50 min-w-56 rounded-2xl border border-white/[0.09] bg-[#131320]/98 p-1.5 text-zinc-100 shadow-2xl backdrop-blur-xl"
+        className="message-context-popover z-50 min-w-56 rounded-2xl border border-white/[0.1] bg-[#131320]/98 p-1.5 text-zinc-100 shadow-2xl backdrop-blur-xl"
       >
         {messageContextMenu && (
-          <div className="space-y-0.5">
-            <button
-              type="button"
-              disabled={deletingInProgress}
-              data-testid="delete-for-me-btn"
-              onClick={() => handleDeleteMessageForMe(messageContextMenu.message)}
-              className="flex w-full touch-manipulation items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition hover:bg-white/[0.07] disabled:opacity-50"
+          <div className="flex flex-col gap-1.5">
+            {/* Primary Contextual Action Row: Reply, React, More */}
+            <div
+              data-testid="message-action-bar"
+              className="flex items-center justify-between gap-1"
             >
-              <Trash2
-                className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400"
-                aria-hidden="true"
-              />
-              <span className="min-w-0">
-                <span className="block text-xs font-medium text-zinc-100">
-                  Delete for me
-                </span>
-                <span className="block text-[11px] text-zinc-400">
-                  Hide only on your devices
-                </span>
-              </span>
-            </button>
+              {!messageContextMenu.message.deleted_for_everyone && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = messageContextMenu.message;
+                      closeMessageContextMenu();
+                      setReplyingTo(target);
+                      composerInputRef.current?.focus();
+                    }}
+                    data-testid="reply-message-btn"
+                    aria-label="Reply to message"
+                    className="hc-msg-action-btn inline-flex flex-1 touch-manipulation items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <Reply className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Reply</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMessageContextMenu((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              panel: prev.panel === 'react' ? 'actions' : 'react',
+                            }
+                          : null
+                      )
+                    }
+                    data-testid="react-message-btn"
+                    aria-label="Add emoji reaction"
+                    aria-expanded={messageContextMenu.panel === 'react'}
+                    className={`hc-msg-action-btn inline-flex flex-1 touch-manipulation items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium transition ${
+                      messageContextMenu.panel === 'react'
+                        ? 'bg-violet-500/20 text-violet-200'
+                        : 'text-zinc-200 hover:bg-white/[0.08] hover:text-white'
+                    }`}
+                  >
+                    <SmilePlus
+                      className="h-3.5 w-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>React</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setMessageContextMenu((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          panel: prev.panel === 'more' ? 'actions' : 'more',
+                        }
+                      : null
+                  )
+                }
+                data-testid="message-menu-btn"
+                aria-label="More message options"
+                aria-expanded={messageContextMenu.panel === 'more'}
+                className={`hc-msg-action-btn inline-flex flex-1 touch-manipulation items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium transition ${
+                  messageContextMenu.panel === 'more'
+                    ? 'bg-white/[0.1] text-white'
+                    : 'text-zinc-200 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <EllipsisVertical
+                  className="h-3.5 w-3.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>More</span>
+              </button>
+            </div>
 
-            {messageContextMenu.message.sender_id === user.id &&
+            {/* Contextual Emoji Reaction Picker */}
+            {messageContextMenu.panel === 'react' &&
               !messageContextMenu.message.deleted_for_everyone && (
+                <div
+                  data-testid="reaction-picker"
+                  className="flex flex-wrap items-center justify-center gap-1 border-t border-white/[0.07] pt-1.5"
+                >
+                  {REACTION_EMOJIS.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() =>
+                        handleToggleReaction(
+                          messageContextMenu.message.id,
+                          emoji
+                        )
+                      }
+                      data-testid={`reaction-option-${emoji}`}
+                      aria-label={`React with ${emoji}`}
+                      className="hc-msg-action-btn inline-flex touch-manipulation items-center justify-center rounded-full px-1.5 py-1 text-base transition hover:scale-115 hover:bg-white/[0.08]"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+            {/* Contextual More Options (Authorized Deletion Actions Only) */}
+            {messageContextMenu.panel === 'more' && (
+              <div
+                data-testid="message-context-menu"
+                className="space-y-0.5 border-t border-white/[0.07] pt-1.5"
+              >
                 <button
                   type="button"
                   disabled={deletingInProgress}
-                  data-testid="delete-for-everyone-btn"
-                  onClick={() => {
-                    const target = messageContextMenu.message;
-                    closeMessageContextMenu();
-                    openNavModal('delete_everyone', {
-                      deleteEveryoneMsg: target,
-                    });
-                  }}
-                  className="flex w-full touch-manipulation items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition hover:bg-rose-500/12 disabled:opacity-50"
+                  data-testid="delete-for-me-btn"
+                  onClick={() =>
+                    handleDeleteMessageForMe(messageContextMenu.message)
+                  }
+                  className="flex w-full touch-manipulation items-start gap-2.5 rounded-xl px-3 py-2 text-left transition hover:bg-white/[0.07] disabled:opacity-50"
                 >
                   <Trash2
-                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-400"
+                    className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400"
                     aria-hidden="true"
                   />
                   <span className="min-w-0">
-                    <span className="block text-xs font-medium text-rose-300">
-                      Delete for everyone
+                    <span className="block text-xs font-medium text-zinc-100">
+                      Delete for me
                     </span>
-                    <span className="block text-[11px] text-rose-300/70">
-                      Remove for both participants
+                    <span className="block text-[11px] text-zinc-400">
+                      Hide only on your devices
                     </span>
                   </span>
                 </button>
-              )}
+
+                {messageContextMenu.message.sender_id === user.id &&
+                  !messageContextMenu.message.deleted_for_everyone && (
+                    <button
+                      type="button"
+                      disabled={deletingInProgress}
+                      data-testid="delete-for-everyone-btn"
+                      onClick={() => {
+                        const target = messageContextMenu.message;
+                        closeMessageContextMenu();
+                        openNavModal('delete_everyone', {
+                          deleteEveryoneMsg: target,
+                        });
+                      }}
+                      className="flex w-full touch-manipulation items-start gap-2.5 rounded-xl px-3 py-2 text-left transition hover:bg-rose-500/12 disabled:opacity-50"
+                    >
+                      <Trash2
+                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-400"
+                        aria-hidden="true"
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-rose-300">
+                          Delete for everyone
+                        </span>
+                        <span className="block text-[11px] text-rose-300/70">
+                          Remove for both participants
+                        </span>
+                      </span>
+                    </button>
+                  )}
+              </div>
+            )}
           </div>
         )}
       </div>

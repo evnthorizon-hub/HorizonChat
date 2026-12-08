@@ -1491,6 +1491,42 @@ export function selectCanonicalActiveSid(
 
 const IDB_PREFIX = 'horizonchat_signal_v2_';
 const IDB_VERSION = 1;
+const CRYPTO_LOCK_TIMEOUT_MS = 12_000;
+const IDB_OPEN_TIMEOUT_MS = 8_000;
+const IDB_TX_TIMEOUT_MS = 8_000;
+
+export type SignalStorageErrorCode =
+  | 'idb_unavailable'
+  | 'idb_open_blocked'
+  | 'idb_open_timeout'
+  | 'idb_open_error'
+  | 'idb_tx_timeout'
+  | 'idb_tx_error'
+  | 'lock_timeout'
+  | 'master_key_unreadable'
+  | 'identity_decrypt_failed'
+  | 'session_decrypt_failed'
+  | 'aborted'
+  | 'crypto_unavailable';
+
+export class SignalStorageError extends Error {
+  readonly code: SignalStorageErrorCode;
+  readonly isStorageError = true;
+
+  constructor(code: SignalStorageErrorCode, message: string) {
+    super(message);
+    this.name = 'SignalStorageError';
+    this.code = code;
+  }
+}
+
+export function isSignalStorageError(err: unknown): err is SignalStorageError {
+  if (!err || typeof err !== 'object') return false;
+  return (
+    err instanceof SignalStorageError ||
+    (err as { isStorageError?: boolean }).isStorageError === true
+  );
+}
 
 const inProcessQueues = new Map<string, Promise<unknown>>();
 const activeChannels = new Map<string, BroadcastChannel>();
@@ -1551,22 +1587,88 @@ export function broadcastCrossTabEvent(event: CrossTabEvent): void {
  * Serializes all cryptographic and IndexedDB state mutations for a userId:
  * 1. Always queues operations within the current JS realm via a FIFO Promise queue.
  * 2. Acquires an exclusive browser-wide Web Lock (`navigator.locks.request`) when supported.
+ * Both queue waiting and Web Lock acquisition are bounded so a stalled holder never hangs forever.
  */
 export async function withUserCryptoLock<T>(
   userId: string,
-  task: () => Promise<T>
+  task: () => Promise<T>,
+  lockTimeoutMs = CRYPTO_LOCK_TIMEOUT_MS,
+  options?: { signal?: AbortSignal }
 ): Promise<T> {
+  const callerSignal = options?.signal;
+  if (callerSignal?.aborted) {
+    throw new SignalStorageError(
+      'aborted',
+      'Local E2EE storage operation was cancelled before acquiring lock.'
+    );
+  }
+
   const lockKey = `horizonchat_crypto_lock_${userId}`;
   const prev = inProcessQueues.get(lockKey) ?? Promise.resolve();
+  const deadline = Date.now() + lockTimeoutMs;
+
+  const waitForPrevious = async (): Promise<void> => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new SignalStorageError(
+        'lock_timeout',
+        `Timed out waiting for local E2EE storage lock after ${lockTimeoutMs}ms.`
+      );
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      await Promise.race([
+        prev,
+        new Promise<never>((_, reject) => {
+          onAbort = () => {
+            reject(
+              new SignalStorageError(
+                'aborted',
+                'Local E2EE storage operation was cancelled while waiting for lock.'
+              )
+            );
+          };
+          if (callerSignal) {
+            if (callerSignal.aborted) {
+              onAbort();
+              return;
+            }
+            callerSignal.addEventListener('abort', onAbort, { once: true });
+          }
+          timer = setTimeout(() => {
+            reject(
+              new SignalStorageError(
+                'lock_timeout',
+                `Timed out waiting for local E2EE storage lock after ${lockTimeoutMs}ms.`
+              )
+            );
+          }, remainingMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (callerSignal && onAbort) {
+        callerSignal.removeEventListener('abort', onAbort);
+      }
+    }
+  };
 
   const runWithBrowserLock = async (): Promise<T> => {
+    if (callerSignal?.aborted) {
+      throw new SignalStorageError(
+        'aborted',
+        'Local E2EE storage operation was cancelled before acquiring browser lock.'
+      );
+    }
+
     const nav =
       typeof navigator !== 'undefined'
         ? (navigator as unknown as {
             locks?: {
               request: <R>(
                 name: string,
-                options: { mode: 'exclusive' },
+                options: { mode: 'exclusive'; signal?: AbortSignal },
                 cb: () => Promise<R>
               ) => Promise<R>;
             };
@@ -1574,19 +1676,135 @@ export async function withUserCryptoLock<T>(
         : undefined;
 
     if (nav?.locks?.request) {
-      return nav.locks.request(lockKey, { mode: 'exclusive' }, task);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new SignalStorageError(
+          'lock_timeout',
+          `Timed out acquiring browser E2EE storage lock after ${lockTimeoutMs}ms.`
+        );
+      }
+      const controller =
+        typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let acquired = false;
+      let abandoned = false;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onCallerAbort: (() => void) | null = null;
+
+      const acquireTimeoutPromise = new Promise<never>((_, reject) => {
+        onCallerAbort = () => {
+          if (acquired) return;
+          abandoned = true;
+          try {
+            controller?.abort();
+          } catch {
+            // ignore abort errors
+          }
+          reject(
+            new SignalStorageError(
+              'aborted',
+              'Local E2EE storage operation was cancelled while acquiring browser lock.'
+            )
+          );
+        };
+        if (callerSignal) {
+          if (callerSignal.aborted) {
+            onCallerAbort();
+            return;
+          }
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+          if (acquired || abandoned) return;
+          abandoned = true;
+          timedOut = true;
+          try {
+            controller?.abort();
+          } catch {
+            // ignore abort errors
+          }
+          reject(
+            new SignalStorageError(
+              'lock_timeout',
+              `Timed out acquiring browser E2EE storage lock after ${lockTimeoutMs}ms.`
+            )
+          );
+        }, remainingMs);
+      });
+
+      const lockReq = nav.locks
+        .request(
+          lockKey,
+          controller
+            ? { mode: 'exclusive', signal: controller.signal }
+            : { mode: 'exclusive' },
+          async () => {
+            if (abandoned || callerSignal?.aborted) {
+              throw new SignalStorageError(
+                timedOut ? 'lock_timeout' : 'aborted',
+                timedOut
+                  ? `Timed out acquiring browser E2EE storage lock after ${lockTimeoutMs}ms.`
+                  : 'Local E2EE storage operation was cancelled before lock callback started.'
+              );
+            }
+            acquired = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (callerSignal && onCallerAbort) {
+              callerSignal.removeEventListener('abort', onCallerAbort);
+              onCallerAbort = null;
+            }
+            return task();
+          }
+        )
+        .catch((err) => {
+          if (
+            !acquired &&
+            err &&
+            typeof err === 'object' &&
+            (err as { name?: string }).name === 'AbortError'
+          ) {
+            throw new SignalStorageError(
+              timedOut ? 'lock_timeout' : 'aborted',
+              timedOut
+                ? `Timed out acquiring browser E2EE storage lock after ${lockTimeoutMs}ms.`
+                : 'Local E2EE storage operation was cancelled.'
+            );
+          }
+          throw err;
+        });
+
+      lockReq.catch(() => {});
+      try {
+        return await Promise.race([lockReq, acquireTimeoutPromise]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (callerSignal && onCallerAbort) {
+          callerSignal.removeEventListener('abort', onCallerAbort);
+        }
+      }
     }
     return task();
   };
 
-  const nextPromise = prev.then(runWithBrowserLock, runWithBrowserLock);
-  inProcessQueues.set(
-    lockKey,
-    nextPromise.then(
-      () => undefined,
-      () => undefined
-    )
+  const nextPromise = waitForPrevious().then(runWithBrowserLock);
+  const settledNext = nextPromise.then(
+    () => undefined,
+    () => undefined
   );
+  // Keep `prev` in the queue tail so a timed-out/aborted waiter can never allow a later task to bypass a still-running holder
+  const tailPromise = prev.then(
+    () => settledNext,
+    () => settledNext
+  );
+  inProcessQueues.set(lockKey, tailPromise);
+  tailPromise.finally(() => {
+    if (inProcessQueues.get(lockKey) === tailPromise) {
+      inProcessQueues.delete(lockKey);
+    }
+  });
   return nextPromise;
 }
 
@@ -1651,14 +1869,72 @@ export function resolveUserDeviceStorageKey(
   return resolved <= 1 ? userId : `${userId}_d${resolved}`;
 }
 
-function openUserSignalDb(userId: string): Promise<IDBDatabase> {
+function openUserSignalDb(
+  userId: string,
+  timeoutMs = IDB_OPEN_TIMEOUT_MS
+): Promise<IDBDatabase> {
   const existing = openDbConnections.get(userId);
   if (existing) {
     return Promise.resolve(existing);
   }
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(
+      new SignalStorageError(
+        'idb_unavailable',
+        'Local E2EE key storage (IndexedDB) is unavailable in this WebView.'
+      )
+    );
+  }
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new SignalStorageError(
+          'idb_open_timeout',
+          `Opening local E2EE key storage timed out after ${timeoutMs}ms. Existing keys were preserved.`
+        )
+      );
+    }, timeoutMs);
+
+    const finishResolve = (db: IDBDatabase) => {
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(db);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
     const dbName = `${IDB_PREFIX}${userId}`;
-    const req = indexedDB.open(dbName, IDB_VERSION);
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(dbName, IDB_VERSION);
+    } catch (err) {
+      finishReject(
+        new SignalStorageError(
+          'idb_open_error',
+          err instanceof Error
+            ? `Failed to open local E2EE storage: ${err.message}`
+            : 'Failed to open local E2EE storage.'
+        )
+      );
+      return;
+    }
+
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('keystore')) {
@@ -1683,16 +1959,42 @@ function openUserSignalDb(userId: string): Promise<IDBDatabase> {
         db.createObjectStore('outbox', { keyPath: 'id' });
       }
     };
+    req.onblocked = () => {
+      finishReject(
+        new SignalStorageError(
+          'idb_open_blocked',
+          'Local E2EE key storage is blocked by another open database connection. Close other tabs or retry.'
+        )
+      );
+    };
     req.onsuccess = () => {
       const db = req.result;
+      const evictConnection = () => {
+        if (openDbConnections.get(userId) === db) {
+          openDbConnections.delete(userId);
+        }
+      };
       db.onversionchange = () => {
         db.close();
-        openDbConnections.delete(userId);
+        evictConnection();
       };
-      openDbConnections.set(userId, db);
-      resolve(db);
+      db.onclose = () => {
+        evictConnection();
+      };
+      if (!settled) {
+        openDbConnections.set(userId, db);
+      }
+      finishResolve(db);
     };
-    req.onerror = () => reject(req.error || new Error('Failed to open Signal IndexedDB.'));
+    req.onerror = () =>
+      finishReject(
+        new SignalStorageError(
+          'idb_open_error',
+          req.error?.message
+            ? `Failed to open local E2EE storage: ${req.error.message}`
+            : 'Failed to open local E2EE storage.'
+        )
+      );
   });
 }
 
@@ -1712,59 +2014,182 @@ function idbGetAll<T>(store: IDBObjectStore): Promise<T[]> {
   });
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
+function txDone(tx: IDBTransaction, timeoutMs = IDB_TX_TIMEOUT_MS): Promise<void> {
   return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction error'));
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    let settled = false;
+    const cleanup = () => {
+      tx.oncomplete = null;
+      tx.onerror = null;
+      tx.onabort = null;
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        tx.abort();
+      } catch {
+        // Ignore if transaction already finished
+      }
+      reject(
+        new SignalStorageError(
+          'idb_tx_timeout',
+          `Local E2EE storage transaction timed out after ${timeoutMs}ms.`
+        )
+      );
+    }, timeoutMs);
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      fn();
+    };
+
+    tx.oncomplete = () => finish(resolve);
+    tx.onerror = () =>
+      finish(() =>
+        reject(
+          new SignalStorageError(
+            'idb_tx_error',
+            tx.error?.message
+              ? `Local E2EE storage transaction error: ${tx.error.message}`
+              : 'Local E2EE storage transaction error.'
+          )
+        )
+      );
+    tx.onabort = () =>
+      finish(() =>
+        reject(
+          new SignalStorageError(
+            'idb_tx_error',
+            tx.error?.message
+              ? `Local E2EE storage transaction aborted: ${tx.error.message}`
+              : 'Local E2EE storage transaction aborted.'
+          )
+        )
+      );
   });
+}
+
+/**
+ * Executes a readonly IndexedDB transaction safely:
+ * attaches tx.oncomplete/onerror/onabort SYNCHRONOUSLY BEFORE any request is awaited
+ * so Chromium/Android WebView auto-commit can never fire oncomplete before listeners attach,
+ * and races transaction timeout/abort against hung requests via Promise.all.
+ */
+async function runIdbRead<T>(
+  db: IDBDatabase,
+  storeNames: string[],
+  reader: (tx: IDBTransaction) => Promise<T>
+): Promise<T> {
+  const tx = db.transaction(storeNames, 'readonly');
+  const done = txDone(tx);
+  let readerPromise: Promise<T>;
+  try {
+    readerPromise = reader(tx);
+  } catch (syncErr) {
+    done.catch(() => {});
+    try {
+      tx.abort();
+    } catch {
+      // ignore
+    }
+    throw syncErr;
+  }
+  const [result] = await Promise.all([readerPromise, done]);
+  return result;
 }
 
 async function getOrCreateStorageMasterKey(
   db: IDBDatabase,
-  userId: string
+  userId: string,
+  signal?: AbortSignal
 ): Promise<CryptoKey> {
-  try {
-    const tx = db.transaction(['keystore'], 'readonly');
-    const existing = await idbGet<{ id: string; key?: CryptoKey; rawB64?: string }>(
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new SignalStorageError(
+      'crypto_unavailable',
+      'WebCrypto API (crypto.subtle) is unavailable in this environment.'
+    );
+  }
+
+  const existing = await runIdbRead(db, ['keystore'], (tx) =>
+    idbGet<{ id: string; key?: CryptoKey; rawB64?: string }>(
       tx.objectStore('keystore'),
       'master'
-    );
-    await txDone(tx);
-    if (existing?.key && typeof existing.key === 'object' && 'type' in existing.key) {
+    )
+  );
+
+  if (existing) {
+    if (existing.key && typeof existing.key === 'object' && 'type' in existing.key) {
+      fallbackMemoryMasterKeys.set(userId, existing.key);
       return existing.key;
     }
-    if (existing?.rawB64) {
-      const rawBytes = base64ToBytes(existing.rawB64);
-      return window.crypto.subtle.importKey(
-        'raw',
-        rawBytes.buffer as ArrayBuffer,
-        { name: 'AES-GCM' },
-        false,
-        ['encrypt', 'decrypt']
-      );
+    if (typeof existing.rawB64 === 'string' && existing.rawB64.trim().length > 0) {
+      try {
+        const rawBytes = base64ToBytes(existing.rawB64);
+        const imported = await window.crypto.subtle.importKey(
+          'raw',
+          rawBytes.buffer as ArrayBuffer,
+          { name: 'AES-GCM' },
+          false,
+          ['encrypt', 'decrypt']
+        );
+        fallbackMemoryMasterKeys.set(userId, imported);
+        return imported;
+      } catch (err) {
+        throw new SignalStorageError(
+          'master_key_unreadable',
+          err instanceof Error
+            ? `Stored local E2EE master key could not be imported (${err.message}). Existing keys were preserved.`
+            : 'Stored local E2EE master key could not be imported. Existing keys were preserved.'
+        );
+      }
     }
-  } catch {
-    // Proceed to generate
+    // Never overwrite an existing master record in an unexpected/unreadable format
+    throw new SignalStorageError(
+      'master_key_unreadable',
+      'Existing local E2EE master key record is unreadable in this WebView. Local keys were preserved untouched.'
+    );
   }
 
   const memKey = fallbackMemoryMasterKeys.get(userId);
   if (memKey) return memKey;
 
-  // Generate non-extractable WebCrypto AES-256-GCM master key
+  if (signal?.aborted) {
+    throw new SignalStorageError(
+      'aborted',
+      'Local E2EE master key initialization was cancelled before writing.'
+    );
+  }
+
+  // First-time initialization: generate non-extractable WebCrypto AES-256-GCM master key
   try {
     const masterKey = await window.crypto.subtle.generateKey(
       { name: 'AES-GCM', length: 256 },
       false,
       ['encrypt', 'decrypt']
     );
+    if (signal?.aborted) {
+      throw new SignalStorageError(
+        'aborted',
+        'Local E2EE master key initialization was cancelled before writing.'
+      );
+    }
     const txW = db.transaction(['keystore'], 'readwrite');
     txW.objectStore('keystore').put({ id: 'master', key: masterKey });
     await txDone(txW);
     fallbackMemoryMasterKeys.set(userId, masterKey);
     return masterKey;
-  } catch {
-    // Fallback for test environments whose structured clone rejects CryptoKey objects
+  } catch (err) {
+    // Only fall back to rawB64 when structured clone of CryptoKey is unsupported (not on IDB timeouts or cancellation)
+    if (
+      isSignalStorageError(err) &&
+      (err.code === 'idb_tx_timeout' || err.code === 'aborted')
+    ) {
+      throw err;
+    }
     const rawKey = window.crypto.getRandomValues(new Uint8Array(32));
     const rawB64 = bytesToBase64(rawKey);
     const imported = await window.crypto.subtle.importKey(
@@ -1774,13 +2199,15 @@ async function getOrCreateStorageMasterKey(
       false,
       ['encrypt', 'decrypt']
     );
-    try {
-      const txW = db.transaction(['keystore'], 'readwrite');
-      txW.objectStore('keystore').put({ id: 'master', rawB64 });
-      await txDone(txW);
-    } catch {
-      // Keep in memory if IDB write fails
+    if (signal?.aborted) {
+      throw new SignalStorageError(
+        'aborted',
+        'Local E2EE master key initialization was cancelled before writing.'
+      );
     }
+    const txW = db.transaction(['keystore'], 'readwrite');
+    txW.objectStore('keystore').put({ id: 'master', rawB64 });
+    await txDone(txW);
     fallbackMemoryMasterKeys.set(userId, imported);
     return imported;
   }
@@ -1850,6 +2277,7 @@ export async function initOrLoadSignalBundle(
     serverDeviceIdentityKey?: string | null;
     deviceCertificate?: DeviceCertificateLinkV2[] | null;
     remainingServerOpks?: number;
+    signal?: AbortSignal;
   }
 ): Promise<{
   identity: IdentityRecordV2;
@@ -1862,26 +2290,33 @@ export async function initOrLoadSignalBundle(
   const resolvedDeviceId = getActiveUserDeviceId(userId, options?.deviceId);
   const storageKey = resolveUserDeviceStorageKey(userId, resolvedDeviceId);
 
-  return withUserCryptoLock(storageKey, async () => {
-    const db = await openUserSignalDb(storageKey);
-    const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
+  return withUserCryptoLock(
+    storageKey,
+    async () => {
+      if (options?.signal?.aborted) {
+        throw new SignalStorageError(
+          'aborted',
+          'Signal bundle initialization was cancelled before opening local storage.'
+        );
+      }
+      const db = await openUserSignalDb(storageKey);
+      const masterKey = await getOrCreateStorageMasterKey(
+        db,
+        storageKey,
+        options?.signal
+      );
 
-    // Phase A: Read current identity, SPKs, and OPKs
-    const txRead = db.transaction(
+    // Phase A: Read current identity, SPKs, and OPKs in a single parallel readonly transaction
+    const [rawIdentityBlob, rawSpkBlobs, rawOpkBlobs] = await runIdbRead(
+      db,
       ['identity', 'signedPreKeys', 'oneTimePreKeys'],
-      'readonly'
+      (txRead) =>
+        Promise.all([
+          idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self'),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('signedPreKeys')),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('oneTimePreKeys')),
+        ])
     );
-    const rawIdentityBlob = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('identity'),
-      'self'
-    );
-    const rawSpkBlobs = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('signedPreKeys')
-    );
-    const rawOpkBlobs = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('oneTimePreKeys')
-    );
-    await txDone(txRead);
 
     // Phase B: Decrypt & compute in memory
     let identity = await decryptStoreRecord<IdentityRecordV2>(
@@ -1889,6 +2324,12 @@ export async function initOrLoadSignalBundle(
       'identity',
       rawIdentityBlob
     );
+    if (rawIdentityBlob && !identity) {
+      throw new SignalStorageError(
+        'identity_decrypt_failed',
+        'Existing local E2EE identity could not be decrypted with the stored key. Existing keys and chats were preserved untouched.'
+      );
+    }
     const spkRecords: SignedPreKeyRecordV2[] = [];
     for (const b of rawSpkBlobs) {
       const dec = await decryptStoreRecord<SignedPreKeyRecordV2>(
@@ -2120,6 +2561,12 @@ export async function initOrLoadSignalBundle(
       newOpkBlobsToWrite.length > 0 ||
       spkIdsToDelete.length > 0
     ) {
+      if (options?.signal?.aborted) {
+        throw new SignalStorageError(
+          'aborted',
+          'Signal bundle initialization was cancelled before writing local storage.'
+        );
+      }
       const txWrite = db.transaction(
         ['identity', 'signedPreKeys', 'oneTimePreKeys'],
         'readwrite'
@@ -2168,7 +2615,10 @@ export async function initOrLoadSignalBundle(
       uploadPayload,
       identityWasReset: forceIdentityReset,
     };
-  });
+  },
+    CRYPTO_LOCK_TIMEOUT_MS,
+    { signal: options?.signal }
+  );
 }
 
 export async function signDeviceRevocation(params: {
@@ -2186,12 +2636,9 @@ export async function signDeviceRevocation(params: {
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
-    const txRead = db.transaction(['identity'], 'readonly');
-    const rawId = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('identity'),
-      'self'
+    const rawId = await runIdbRead(db, ['identity'], (txRead) =>
+      idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self')
     );
-    await txDone(txRead);
     const identity = await decryptStoreRecord<IdentityRecordV2>(
       masterKey,
       'identity',
@@ -2392,15 +2839,15 @@ export async function buildDeviceLinkApprovalPayload(params: {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
 
-    const txRead = db.transaction(['identity', 'decryptedMessages'], 'readonly');
-    const rawId = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('identity'),
-      'self'
+    const [rawId, allDecBlobs] = await runIdbRead(
+      db,
+      ['identity', 'decryptedMessages'],
+      (txRead) =>
+        Promise.all([
+          idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self'),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('decryptedMessages')),
+        ])
     );
-    const allDecBlobs = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('decryptedMessages')
-    );
-    await txDone(txRead);
 
     const identity = await decryptStoreRecord<IdentityRecordV2>(
       masterKey,
@@ -2756,12 +3203,15 @@ export async function rotateSignedPreKeyNow(
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
 
-    const txRead = db.transaction(['identity', 'signedPreKeys'], 'readonly');
-    const rawId = await idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self');
-    const rawSpks = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('signedPreKeys')
+    const [rawId, rawSpks] = await runIdbRead(
+      db,
+      ['identity', 'signedPreKeys'],
+      (txRead) =>
+        Promise.all([
+          idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self'),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('signedPreKeys')),
+        ])
     );
-    await txDone(txRead);
 
     const identity = await decryptStoreRecord<IdentityRecordV2>(
       masterKey,
@@ -2964,9 +3414,9 @@ export async function hasActiveRoomSessionV2(
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
-    const tx = db.transaction(['sessions'], 'readonly');
-    const raw = await idbGet<EncryptedBlobRecord>(tx.objectStore('sessions'), roomId);
-    await txDone(tx);
+    const raw = await runIdbRead(db, ['sessions'], (tx) =>
+      idbGet<EncryptedBlobRecord>(tx.objectStore('sessions'), roomId)
+    );
     const rec = await decryptStoreRecord<RoomSessionRecord>(
       masterKey,
       'sessions',
@@ -3039,17 +3489,17 @@ export async function hasActiveMultiDeviceSessionsV2(params: {
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
-    const tx = db.transaction(['sessions'], 'readonly');
-    const sessStore = tx.objectStore('sessions');
-    const rawBlobs = await Promise.all(
-      requiredTargets.map((t) =>
-        idbGet<EncryptedBlobRecord>(
-          sessStore,
-          getDeviceSessionStoreKey(roomId, userId, t.targetUserId, t.targetDeviceId)
+    const rawBlobs = await runIdbRead(db, ['sessions'], (tx) => {
+      const sessStore = tx.objectStore('sessions');
+      return Promise.all(
+        requiredTargets.map((t) =>
+          idbGet<EncryptedBlobRecord>(
+            sessStore,
+            getDeviceSessionStoreKey(roomId, userId, t.targetUserId, t.targetDeviceId)
+          )
         )
-      )
-    );
-    await txDone(tx);
+      );
+    });
 
     for (let i = 0; i < requiredTargets.length; i++) {
       const target = requiredTargets[i];
@@ -3151,23 +3601,19 @@ export async function encryptRoomMessageV2(params: {
     const uidCacheKey = `uid:${roomId}:${clientMsgUid}`;
 
     // Phase A1: Read identity, outbox, and cached decrypted message
-    const txReadInit = db.transaction(
+    const [rawIdentity, rawOutbox, rawCached] = await runIdbRead(
+      db,
       ['identity', 'outbox', 'decryptedMessages'],
-      'readonly'
+      (txReadInit) =>
+        Promise.all([
+          idbGet<EncryptedBlobRecord>(txReadInit.objectStore('identity'), 'self'),
+          idbGet<EncryptedBlobRecord>(txReadInit.objectStore('outbox'), outboxKey),
+          idbGet<EncryptedBlobRecord>(
+            txReadInit.objectStore('decryptedMessages'),
+            uidCacheKey
+          ),
+        ])
     );
-    const rawIdentity = await idbGet<EncryptedBlobRecord>(
-      txReadInit.objectStore('identity'),
-      'self'
-    );
-    const rawOutbox = await idbGet<EncryptedBlobRecord>(
-      txReadInit.objectStore('outbox'),
-      outboxKey
-    );
-    const rawCached = await idbGet<EncryptedBlobRecord>(
-      txReadInit.objectStore('decryptedMessages'),
-      uidCacheKey
-    );
-    await txDone(txReadInit);
 
     const existingOutbox = await decryptStoreRecord<OutboxEntryV2>(
       masterKey,
@@ -3342,14 +3788,14 @@ export async function encryptRoomMessageV2(params: {
     }
 
     // Read existing sessions for all target devices
-    const txReadSess = db.transaction(['sessions'], 'readonly');
-    const sessStore = txReadSess.objectStore('sessions');
-    const rawSessBlobs = await Promise.all(
-      targets.map((t) =>
-        idbGet<EncryptedBlobRecord>(sessStore, t.sessionStoreKey)
-      )
-    );
-    await txDone(txReadSess);
+    const rawSessBlobs = await runIdbRead(db, ['sessions'], (txReadSess) => {
+      const sessStore = txReadSess.objectStore('sessions');
+      return Promise.all(
+        targets.map((t) =>
+          idbGet<EncryptedBlobRecord>(sessStore, t.sessionStoreKey)
+        )
+      );
+    });
 
     // Prepare shared media attachment ciphertext ONCE if this is a media message
     const nowIso = new Date().toISOString();
@@ -3450,6 +3896,12 @@ export async function encryptRoomMessageV2(params: {
         'sessions',
         rawSessBlobs[i]
       );
+      if (rawSessBlobs[i] && !roomRecord) {
+        throw new SignalStorageError(
+          'session_decrypt_failed',
+          'Existing Double Ratchet session state could not be decrypted. Local ratchet state was preserved untouched.'
+        );
+      }
 
       if (
         !roomRecord ||
@@ -3678,12 +4130,12 @@ export async function acknowledgeSentMessageV2(params: {
     const idCacheKey = `id:${roomId}:${serverMessageId}`;
     const outboxKey = `${roomId}:${clientMsgUid}`;
 
-    const txRead = db.transaction(['decryptedMessages'], 'readonly');
-    const rawUidBlob = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('decryptedMessages'),
-      uidCacheKey
+    const rawUidBlob = await runIdbRead(db, ['decryptedMessages'], (txRead) =>
+      idbGet<EncryptedBlobRecord>(
+        txRead.objectStore('decryptedMessages'),
+        uidCacheKey
+      )
     );
-    await txDone(txRead);
 
     const existing = await decryptStoreRecord<CachedDecryptedMessageV2>(
       masterKey,
@@ -3741,22 +4193,18 @@ export async function getCachedDecryptedMessageV2(params: {
   const db = await openUserSignalDb(storageKey);
   const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
 
-  const tx = db.transaction(['decryptedMessages'], 'readonly');
-  const store = tx.objectStore('decryptedMessages');
-  let rawBlob: EncryptedBlobRecord | undefined;
-  if (serverMessageId) {
-    rawBlob = await idbGet<EncryptedBlobRecord>(
-      store,
-      `id:${roomId}:${serverMessageId}`
-    );
-  }
-  if (!rawBlob && clientMsgUid) {
-    rawBlob = await idbGet<EncryptedBlobRecord>(
-      store,
-      `uid:${roomId}:${clientMsgUid}`
-    );
-  }
-  await txDone(tx);
+  const [rawById, rawByUid] = await runIdbRead(db, ['decryptedMessages'], (tx) => {
+    const store = tx.objectStore('decryptedMessages');
+    return Promise.all([
+      serverMessageId
+        ? idbGet<EncryptedBlobRecord>(store, `id:${roomId}:${serverMessageId}`)
+        : Promise.resolve(undefined),
+      clientMsgUid
+        ? idbGet<EncryptedBlobRecord>(store, `uid:${roomId}:${clientMsgUid}`)
+        : Promise.resolve(undefined),
+    ]);
+  });
+  const rawBlob = rawById || rawByUid;
   return decryptStoreRecord<CachedDecryptedMessageV2>(
     masterKey,
     'decryptedMessages',
@@ -3943,39 +4391,34 @@ export async function decryptRoomMessageV2(params: {
     const uidCacheKey = `uid:${roomId}:${messageUid}`;
 
     // Phase A: Read cache, identity, SPK, OPK, and pairwise session inside lock
-    const txRead = db.transaction(
-      ['decryptedMessages', 'identity', 'signedPreKeys', 'oneTimePreKeys', 'sessions'],
-      'readonly'
-    );
-    const decStore = txRead.objectStore('decryptedMessages');
-    const rawById = await idbGet<EncryptedBlobRecord>(decStore, idCacheKey);
-    const rawByUid =
-      !rawById && messageUid
-        ? await idbGet<EncryptedBlobRecord>(decStore, uidCacheKey)
-        : undefined;
-    const rawIdentity = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('identity'),
-      'self'
-    );
-    const rawRoomSess = await idbGet<EncryptedBlobRecord>(
-      txRead.objectStore('sessions'),
-      sessionStoreKey
-    );
-    const rawSpk =
-      header && header.t === 3 && typeof header.spk === 'number'
-        ? await idbGet<EncryptedBlobRecord>(
-            txRead.objectStore('signedPreKeys'),
-            String(header.spk)
-          )
-        : undefined;
-    const rawOpk =
-      header && header.t === 3 && typeof header.opk === 'number'
-        ? await idbGet<EncryptedBlobRecord>(
-            txRead.objectStore('oneTimePreKeys'),
-            String(header.opk)
-          )
-        : undefined;
-    await txDone(txRead);
+    const [rawById, rawByUid, rawIdentity, rawRoomSess, rawSpk, rawOpk] =
+      await runIdbRead(
+        db,
+        ['decryptedMessages', 'identity', 'signedPreKeys', 'oneTimePreKeys', 'sessions'],
+        (txRead) => {
+          const decStore = txRead.objectStore('decryptedMessages');
+          return Promise.all([
+            idbGet<EncryptedBlobRecord>(decStore, idCacheKey),
+            messageUid
+              ? idbGet<EncryptedBlobRecord>(decStore, uidCacheKey)
+              : Promise.resolve(undefined),
+            idbGet<EncryptedBlobRecord>(txRead.objectStore('identity'), 'self'),
+            idbGet<EncryptedBlobRecord>(txRead.objectStore('sessions'), sessionStoreKey),
+            header && header.t === 3 && typeof header.spk === 'number'
+              ? idbGet<EncryptedBlobRecord>(
+                  txRead.objectStore('signedPreKeys'),
+                  String(header.spk)
+                )
+              : Promise.resolve(undefined),
+            header && header.t === 3 && typeof header.opk === 'number'
+              ? idbGet<EncryptedBlobRecord>(
+                  txRead.objectStore('oneTimePreKeys'),
+                  String(header.opk)
+                )
+              : Promise.resolve(undefined),
+          ]);
+        }
+      );
 
     // Check cache first (handles page reloads, own sent messages, synced history, and cross-tab already-decrypted messages)
     const cachedHit = await decryptStoreRecord<CachedDecryptedMessageV2>(
@@ -4051,6 +4494,12 @@ export async function decryptRoomMessageV2(params: {
       'sessions',
       rawRoomSess
     );
+    if (rawRoomSess && !roomRecord) {
+      throw new SignalStorageError(
+        'session_decrypt_failed',
+        'Existing Double Ratchet session state could not be decrypted. Local ratchet state was preserved untouched.'
+      );
+    }
 
     let consumedOpkIdToDelete: string | null = null;
     let targetSession: RatchetSessionState | undefined =
@@ -4570,12 +5019,12 @@ export async function purgeDeletedMessageFromCacheV2(params: {
     let resolvedUid = clientMsgUid || null;
 
     if (!resolvedUid) {
-      const txRead = db.transaction(['decryptedMessages'], 'readonly');
-      const raw = await idbGet<EncryptedBlobRecord>(
-        txRead.objectStore('decryptedMessages'),
-        idCacheKey
+      const raw = await runIdbRead(db, ['decryptedMessages'], (txRead) =>
+        idbGet<EncryptedBlobRecord>(
+          txRead.objectStore('decryptedMessages'),
+          idCacheKey
+        )
       );
-      await txDone(txRead);
       const dec = await decryptStoreRecord<CachedDecryptedMessageV2>(
         masterKey,
         'decryptedMessages',
@@ -4611,14 +5060,15 @@ export async function purgeRoomMessagesCacheV2(
   const storageKey = resolveUserDeviceStorageKey(userId, resolvedDeviceId);
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
-    const txRead = db.transaction(['decryptedMessages', 'outbox'], 'readonly');
-    const allDec = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('decryptedMessages')
+    const [allDec, allOut] = await runIdbRead(
+      db,
+      ['decryptedMessages', 'outbox'],
+      (txRead) =>
+        Promise.all([
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('decryptedMessages')),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('outbox')),
+        ])
     );
-    const allOut = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('outbox')
-    );
-    await txDone(txRead);
 
     const decPrefixId = `id:${roomId}:`;
     const decPrefixUid = `uid:${roomId}:`;
@@ -4653,20 +5103,16 @@ export async function purgeRoomStateFromCacheV2(
   const storageKey = resolveUserDeviceStorageKey(userId, resolvedDeviceId);
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
-    const txRead = db.transaction(
+    const [allSess, allDec, allOut] = await runIdbRead(
+      db,
       ['sessions', 'decryptedMessages', 'outbox'],
-      'readonly'
+      (txRead) =>
+        Promise.all([
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('sessions')),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('decryptedMessages')),
+          idbGetAll<EncryptedBlobRecord>(txRead.objectStore('outbox')),
+        ])
     );
-    const allSess = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('sessions')
-    );
-    const allDec = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('decryptedMessages')
-    );
-    const allOut = await idbGetAll<EncryptedBlobRecord>(
-      txRead.objectStore('outbox')
-    );
-    await txDone(txRead);
 
     const decPrefixId = `id:${roomId}:`;
     const decPrefixUid = `uid:${roomId}:`;
@@ -4758,9 +5204,9 @@ export async function getPendingOutboxEntriesV2(
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
-    const tx = db.transaction(['outbox'], 'readonly');
-    const allBlobs = await idbGetAll<EncryptedBlobRecord>(tx.objectStore('outbox'));
-    await txDone(tx);
+    const allBlobs = await runIdbRead(db, ['outbox'], (tx) =>
+      idbGetAll<EncryptedBlobRecord>(tx.objectStore('outbox'))
+    );
 
     const entries: OutboxEntryV2[] = [];
     for (const b of allBlobs) {
@@ -4797,12 +5243,9 @@ export async function getRoomSessionInspectionV2(
   return withUserCryptoLock(storageKey, async () => {
     const db = await openUserSignalDb(storageKey);
     const masterKey = await getOrCreateStorageMasterKey(db, storageKey);
-    const tx = db.transaction(['sessions'], 'readonly');
-    const raw = await idbGet<EncryptedBlobRecord>(
-      tx.objectStore('sessions'),
-      sessionKey
+    const raw = await runIdbRead(db, ['sessions'], (tx) =>
+      idbGet<EncryptedBlobRecord>(tx.objectStore('sessions'), sessionKey)
     );
-    await txDone(tx);
     return decryptStoreRecord<RoomSessionRecord>(masterKey, 'sessions', raw);
   });
 }

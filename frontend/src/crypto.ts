@@ -896,32 +896,64 @@ export function getPeerV2UpgradeTimestamp(
 }
 
 export async function getOrCreateDeviceKeyPair(
-  userId: string
+  userId: string,
+  options?: { signal?: AbortSignal }
 ): Promise<DeviceIdentityKeys> {
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error(
+      'WebCrypto API (crypto.subtle) is unavailable in this environment.'
+    );
+  }
   const storageKey = getE2eeStorageKey(userId);
+  let rawStored: string | null;
   try {
-    const rawStored = window.localStorage.getItem(storageKey);
-    if (rawStored) {
-      const parsed = JSON.parse(rawStored) as {
+    rawStored = window.localStorage.getItem(storageKey);
+  } catch (err) {
+    throw new Error(
+      err instanceof Error
+        ? `Unable to read local device keypair from storage (${err.message}). Existing keys were preserved.`
+        : 'Unable to read local device keypair from storage. Existing keys were preserved.'
+    );
+  }
+
+  if (rawStored) {
+    let parsedStored: {
+      privateJwk?: JsonWebKey;
+      publicKeyBase64?: string;
+    };
+    try {
+      parsedStored = JSON.parse(rawStored) as {
         privateJwk?: JsonWebKey;
         publicKeyBase64?: string;
       };
-      if (parsed.privateJwk && parsed.publicKeyBase64) {
-        const privateKey = await window.crypto.subtle.importKey(
-          'jwk',
-          parsed.privateJwk,
-          { name: 'ECDH', namedCurve: 'P-256' },
-          false,
-          ['deriveKey', 'deriveBits']
-        );
-        return {
-          privateKey,
-          publicKeyBase64: parsed.publicKeyBase64,
-        };
-      }
+    } catch {
+      throw new Error(
+        'Existing local device keypair record is unreadable. Local keys were preserved untouched.'
+      );
     }
-  } catch {
-    // Regenerate if local storage entry was corrupted
+    if (!parsedStored?.privateJwk || !parsedStored?.publicKeyBase64) {
+      throw new Error(
+        'Existing local device keypair record is incomplete. Local keys were preserved untouched.'
+      );
+    }
+    // Existing identity is present: never regenerate or overwrite it if WebCrypto import fails
+    const privateKey = await window.crypto.subtle.importKey(
+      'jwk',
+      parsedStored.privateJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveKey', 'deriveBits']
+    );
+    return {
+      privateKey,
+      publicKeyBase64: parsedStored.publicKeyBase64,
+    };
+  }
+
+  if (options?.signal?.aborted) {
+    throw new Error(
+      'Device keypair initialization was cancelled before creating a new identity.'
+    );
   }
 
   const keyPair = await window.crypto.subtle.generateKey(
@@ -939,6 +971,12 @@ export async function getOrCreateDeviceKeyPair(
     keyPair.publicKey
   );
   const publicKeyBase64 = bytesToBase64(new Uint8Array(spkiBuffer));
+
+  if (options?.signal?.aborted) {
+    throw new Error(
+      'Device keypair initialization was cancelled before saving to local storage.'
+    );
+  }
 
   try {
     window.localStorage.setItem(

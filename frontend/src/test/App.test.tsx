@@ -4,7 +4,13 @@ import React, { act } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { initOrRestoreSession, SESSION_STORAGE_KEY } from '../api';
+import {
+  fetchRooms,
+  initOrRestoreSession,
+  isApiTimeoutError,
+  isNetworkOrTimeoutError,
+  SESSION_STORAGE_KEY,
+} from '../api';
 import { AVATAR_PRESET_LIST, getAvatarSvgDataUri } from '../avatars';
 import {
   TOTAL_UNICODE_EMOJI_COUNT,
@@ -591,7 +597,11 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       );
     });
 
-    // 3. Click Reply -> shows reply composer banner
+    // 3. No permanent inline buttons beside message; open contextual action menu & click Reply
+    expect(screen.queryByTestId('reply-message-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('react-message-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('message-menu-btn')).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByTestId('message-bubble'));
     fireEvent.click(screen.getByTestId('reply-message-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('reply-composer-banner')).toHaveTextContent(
@@ -617,7 +627,8 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       expect(screen.getByTestId('reaction-pill')).toHaveTextContent('🔥');
     });
 
-    // 5. Delete own message for me via context menu
+    // 5. Delete own message for me via contextual More -> Delete for me
+    fireEvent.contextMenu(screen.getByTestId('message-bubble'));
     fireEvent.click(screen.getByTestId('message-menu-btn'));
     fireEvent.click(screen.getByTestId('delete-for-me-btn'));
     await waitFor(() => {
@@ -2463,8 +2474,9 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       { timeout: 4000 }
     );
 
-    // 1. Right-click on peer's message -> shows ONLY "Delete for me" (no "Delete for everyone", no "Unsend")
+    // 1. Right-click on peer's message -> Reply/React/More -> More shows ONLY "Delete for me" (no "Delete for everyone", no "Unsend")
     fireEvent.contextMenu(screen.getByText('Peer message to delete for me only'));
+    fireEvent.click(screen.getByTestId('message-menu-btn'));
     expect(screen.getByTestId('delete-for-me-btn')).toBeInTheDocument();
     expect(
       screen.queryByTestId('delete-for-everyone-btn')
@@ -2483,10 +2495,11 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       method: 'DELETE',
     });
 
-    // 2. Right-click on own message -> shows EXACTLY TWO options (Delete for me & Delete for everyone)
+    // 2. Right-click on own message -> More shows EXACTLY TWO options (Delete for me & Delete for everyone)
     fireEvent.contextMenu(
       screen.getByText('My own message to delete for everyone')
     );
+    fireEvent.click(screen.getByTestId('message-menu-btn'));
     const contextMenuEl = screen.getByTestId('message-context-menu');
     expect(contextMenuEl.querySelectorAll('button').length).toBe(2);
     expect(screen.getByTestId('delete-for-me-btn')).toBeInTheDocument();
@@ -3671,10 +3684,10 @@ describe('HorizonChat E2EE & Identity MVP', () => {
       /\.safe-top-header\s*\{[^}]*padding-block-start:\s*calc\(var\(--hc-safe-top\)\s*\+\s*0\.625rem\)/
     );
     expect(unlayeredCss).toMatch(
-      /\.safe-bottom-bar\s*\{[^}]*padding-block-end:\s*calc\(var\(--hc-safe-bottom\)\s*\+\s*0\.5rem\)/
+      /\.safe-bottom-bar\s*\{[^}]*padding-block-end:\s*calc\(var\(--hc-safe-bottom\)\s*\+\s*0\.375rem\)/
     );
     expect(unlayeredCss).toMatch(
-      /\.safe-chat-messages\s*\{[^}]*padding-inline-start:\s*max\(0\.75rem,\s*calc\(var\(--hc-safe-left\)\s*\+\s*0\.75rem\)\)/
+      /\.safe-chat-messages\s*\{[^}]*padding-inline-start:\s*max\(0\.625rem,\s*calc\(var\(--hc-safe-left\)\s*\+\s*0\.5rem\)\)/
     );
     expect(unlayeredCss).toMatch(
       /\.safe-chat-banner\s*\{[^}]*padding-inline-start:\s*max\(0\.875rem,\s*calc\(var\(--hc-safe-left\)\s*\+\s*0\.75rem\)\)/
@@ -3905,4 +3918,772 @@ describe('HorizonChat E2EE & Identity MVP', () => {
 
     uiMount.unmount();
   });
+
+  it('surfaces actionable Local Key Storage Error on blocked IndexedDB without hanging or wiping keys, recovers on retry, and distinguishes backend unavailable vs invalid access key', async () => {
+    const userId = 'user-idb-resilience-1';
+    const roomId = 'room-idb-resilience-1';
+    await purgeAllUserSignalStateV2(userId, 1);
+    window.localStorage.setItem(SESSION_STORAGE_KEY, 'tok-existing-session-99');
+    const preExistingKeys = await getOrCreateDeviceKeyPair(userId);
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url === '/api/session' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: userId,
+              display_name: 'Voyager-Safe',
+              avatar: 'nebula',
+              public_key: preExistingKeys.publicKeyBase64,
+            },
+            session_token: 'tok-existing-session-99',
+            avatars: AVATAR_PRESET_LIST.map((a) => a.id),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === '/api/rooms' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            rooms: [
+              {
+                id: roomId,
+                name: 'Existing Encrypted Room',
+                invite_code: 'KEEP-2026-01',
+                created_by: userId,
+                created_at: new Date().toISOString(),
+                members: [
+                  {
+                    id: userId,
+                    display_name: 'Voyager-Safe',
+                    avatar: 'nebula',
+                    online: true,
+                  },
+                ],
+                peer: null,
+                last_message: null,
+                online_user_ids: [userId],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/messages') && method === 'GET') {
+        return new Response(
+          JSON.stringify({ messages: [], has_more: false, latest_seq: 0 }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+
+    // 1. Block indexedDB.open on first launch -> must exit loading screen with Local Key Storage Error
+    let blockOpenOnce = true;
+    const origIdbOpen = indexedDB.open.bind(indexedDB);
+    const openSpy = vi.spyOn(indexedDB, 'open').mockImplementation(((
+      name: string,
+      version?: number
+    ) => {
+      if (blockOpenOnce && name.startsWith('horizonchat_signal_v2_')) {
+        blockOpenOnce = false;
+        const fakeReq = {
+          onupgradeneeded: null as (() => void) | null,
+          onblocked: null as (() => void) | null,
+          onsuccess: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+        };
+        setTimeout(() => {
+          fakeReq.onblocked?.();
+        }, 0);
+        return fakeReq as unknown as IDBOpenDBRequest;
+      }
+      return origIdbOpen(name, version);
+    }) as typeof indexedDB.open);
+
+    const mount1 = render(<App />);
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('init-error-screen')).toBeInTheDocument();
+        expect(screen.getByTestId('init-error-screen')).toHaveAttribute(
+          'data-error-category',
+          'storage'
+        );
+        expect(screen.getByText('Local Key Storage Error')).toBeInTheDocument();
+        expect(screen.getByTestId('init-diagnostics')).toHaveTextContent(
+          /signal_v2_init: error \(idb_open_blocked\)/
+        );
+      },
+      { timeout: 4000 }
+    );
+
+    // Existing session token and localStorage device keypair MUST remain untouched
+    expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBe(
+      'tok-existing-session-99'
+    );
+    const afterFailureKeys = await getOrCreateDeviceKeyPair(userId);
+    expect(afterFailureKeys.publicKeyBase64).toBe(preExistingKeys.publicKeyBase64);
+
+    // Clicking safe Retry recovers cleanly and restores the existing room without losing identity
+    fireEvent.click(screen.getByTestId('retry-init-btn'));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('current-user-name')).toHaveTextContent(
+          'Voyager-Safe'
+        );
+        expect(screen.getByTestId('active-room-title')).toHaveTextContent(
+          'Existing Encrypted Room'
+        );
+      },
+      { timeout: 4000 }
+    );
+    openSpy.mockRestore();
+    mount1.unmount();
+
+    // 2. Backend unavailable (network error, no cached session) -> distinct Connection Unavailable screen
+    window.localStorage.clear();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      })
+    );
+    const mount2 = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('init-error-screen')).toHaveAttribute(
+        'data-error-category',
+        'network'
+      );
+      expect(screen.getByText('Connection Unavailable')).toBeInTheDocument();
+      expect(screen.queryByTestId('access-key-prompt')).not.toBeInTheDocument();
+    });
+    mount2.unmount();
+
+    // 3. Incorrect server access key (403 + X-Horizon-Access-Key-Required) -> distinct Access Key Prompt
+    window.localStorage.setItem('horizonchat_server_access_key', 'wrong-key');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(
+          JSON.stringify({
+            detail:
+              'Server access key required. Enter the private invite key to join this HorizonChat server.',
+          }),
+          {
+            status: 403,
+            headers: { 'X-Horizon-Access-Key-Required': 'true' },
+          }
+        );
+      })
+    );
+    const mount3 = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('access-key-prompt')).toBeInTheDocument();
+      expect(screen.getByTestId('access-key-error')).toHaveTextContent(
+        /Invalid server access key/i
+      );
+      expect(screen.queryByTestId('init-error-screen')).not.toBeInTheDocument();
+    });
+    mount3.unmount();
+
+    // 4. API request timeout (including stalled response.json() body) is cleanly distinguished
+    //    from non-timeout network failures, and cleans up AbortController without hanging.
+    let bodyAbortFired = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => {
+          bodyAbortFired = true;
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => new Promise(() => {}),
+        } as unknown as Response;
+      })
+    );
+    let bodyTimeoutErr: unknown = null;
+    try {
+      await fetchRooms({ timeoutMs: 50 });
+    } catch (e) {
+      bodyTimeoutErr = e;
+    }
+    expect(bodyAbortFired).toBe(true);
+    expect(isApiTimeoutError(bodyTimeoutErr)).toBe(true);
+    expect(isNetworkOrTimeoutError(bodyTimeoutErr)).toBe(true);
+    expect((bodyTimeoutErr as { isNetworkError?: boolean }).isNetworkError).toBeUndefined();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      })
+    );
+    let netErr: unknown = null;
+    try {
+      await fetchRooms({ timeoutMs: 500 });
+    } catch (e) {
+      netErr = e;
+    }
+    expect(isApiTimeoutError(netErr)).toBe(false);
+    expect(isNetworkOrTimeoutError(netErr)).toBe(true);
+    expect((netErr as { isNetworkError?: boolean }).isNetworkError).toBe(true);
+
+    await purgeAllUserSignalStateV2(userId, 1);
+  }, 15000);
+
+  it('supports compact grouped message bubbles, contextual long-press actions on incoming/outgoing messages, scroll cancellation, menu dismissal, voice playback, and all message types', async () => {
+    const userId = 'user-ux-redesign-1';
+    const peerId = 'peer-ux-redesign-2';
+    const roomId = 'room-ux-redesign-1';
+    await purgeAllUserSignalStateV2(userId, 1);
+
+    const selfKeys = await getOrCreateDeviceKeyPair(userId);
+    const peerKeys = await getOrCreateDeviceKeyPair(peerId);
+    const sharedRoomKey = await deriveSharedRoomKey(
+      selfKeys.privateKey,
+      peerKeys.publicKeyBase64,
+      roomId
+    );
+
+    const baseTime = Date.now() - 60_000;
+    const encText1 = await encryptMessageContent(
+      sharedRoomKey,
+      'Hey there',
+      roomId
+    );
+    const encText2 = await encryptMessageContent(
+      sharedRoomKey,
+      'Consecutive follow-up from peer',
+      roomId
+    );
+    const longUnbroken =
+      'https://horizonchat.example/super-long-unbroken-segment-without-any-spaces-1234567890abcdef1234567890';
+    const encLongOwn = await encryptMessageContent(
+      sharedRoomKey,
+      longUnbroken,
+      roomId
+    );
+    const encImage = await encryptMessageContent(
+      sharedRoomKey,
+      JSON.stringify({
+        type: 'image',
+        dataUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        caption: '',
+      }),
+      roomId
+    );
+    const encVoice = await encryptMessageContent(
+      sharedRoomKey,
+      JSON.stringify({
+        type: 'voice',
+        dataUrl:
+          'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=',
+        duration: 3.0,
+        waveform: [0.3, 0.7, 0.5, 0.9, 0.4],
+      }),
+      roomId
+    );
+    const encGif = await encryptMessageContent(
+      sharedRoomKey,
+      JSON.stringify({
+        type: 'gif',
+        gifUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+        title: 'Orbit Wave',
+      }),
+      roomId
+    );
+
+    const roomMessages = [
+      {
+        id: 'm-peer-1',
+        seq_id: 1,
+        room_id: roomId,
+        sender_id: peerId,
+        sender_name: 'NebulaPeer',
+        sender_avatar: 'aurora',
+        content: encText1,
+        message_type: 'text',
+        attachment_mime: null,
+        reply_to_id: null,
+        delivered_at: new Date(baseTime).toISOString(),
+        read_at: null,
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime).toISOString(),
+      },
+      {
+        id: 'm-peer-2',
+        seq_id: 2,
+        room_id: roomId,
+        sender_id: peerId,
+        sender_name: 'NebulaPeer',
+        sender_avatar: 'aurora',
+        content: encText2,
+        message_type: 'text',
+        attachment_mime: null,
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 20_000).toISOString(),
+        read_at: null,
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime + 20_000).toISOString(),
+      },
+      {
+        id: 'm-own-long',
+        seq_id: 3,
+        room_id: roomId,
+        sender_id: userId,
+        sender_name: 'Voyager-UX',
+        sender_avatar: 'nebula',
+        content: encLongOwn,
+        message_type: 'text',
+        attachment_mime: null,
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 30_000).toISOString(),
+        read_at: new Date(baseTime + 35_000).toISOString(),
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime + 30_000).toISOString(),
+      },
+      {
+        id: 'm-peer-voice',
+        seq_id: 4,
+        room_id: roomId,
+        sender_id: peerId,
+        sender_name: 'NebulaPeer',
+        sender_avatar: 'aurora',
+        content: encVoice,
+        message_type: 'voice',
+        attachment_mime: 'audio/wav',
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 40_000).toISOString(),
+        read_at: null,
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime + 40_000).toISOString(),
+      },
+      {
+        id: 'm-peer-img',
+        seq_id: 5,
+        room_id: roomId,
+        sender_id: peerId,
+        sender_name: 'NebulaPeer',
+        sender_avatar: 'aurora',
+        content: encImage,
+        message_type: 'image',
+        attachment_mime: 'image/png',
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 45_000).toISOString(),
+        read_at: null,
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime + 45_000).toISOString(),
+      },
+      {
+        id: 'm-peer-gif',
+        seq_id: 6,
+        room_id: roomId,
+        sender_id: peerId,
+        sender_name: 'NebulaPeer',
+        sender_avatar: 'aurora',
+        content: encGif,
+        message_type: 'gif',
+        attachment_mime: 'image/gif',
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 50_000).toISOString(),
+        read_at: null,
+        deleted_for_everyone: false,
+        reactions: [],
+        created_at: new Date(baseTime + 50_000).toISOString(),
+      },
+      {
+        id: 'm-deleted',
+        seq_id: 7,
+        room_id: roomId,
+        sender_id: userId,
+        sender_name: 'Voyager-UX',
+        sender_avatar: 'nebula',
+        content: '',
+        message_type: 'text',
+        attachment_mime: null,
+        reply_to_id: null,
+        delivered_at: new Date(baseTime + 55_000).toISOString(),
+        read_at: null,
+        deleted_for_everyone: true,
+        reactions: [],
+        created_at: new Date(baseTime + 55_000).toISOString(),
+      },
+    ];
+
+    const roomObj = {
+      id: roomId,
+      name: 'Compact Chat UX',
+      invite_code: 'COMP-2026-UX',
+      created_by: userId,
+      created_at: new Date(baseTime).toISOString(),
+      members: [
+        {
+          id: userId,
+          display_name: 'Voyager-UX',
+          avatar: 'nebula',
+          public_key: selfKeys.publicKeyBase64,
+          online: true,
+        },
+        {
+          id: peerId,
+          display_name: 'NebulaPeer',
+          avatar: 'aurora',
+          public_key: peerKeys.publicKeyBase64,
+          online: true,
+        },
+      ],
+      peer: {
+        id: peerId,
+        display_name: 'NebulaPeer',
+        avatar: 'aurora',
+        public_key: peerKeys.publicKeyBase64,
+        online: true,
+      },
+      last_message: roomMessages[roomMessages.length - 1],
+      online_user_ids: [userId, peerId],
+    };
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url === '/api/session' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: userId,
+              display_name: 'Voyager-UX',
+              avatar: 'nebula',
+              public_key: selfKeys.publicKeyBase64,
+            },
+            session_token: 'tok-ux-1',
+            avatars: AVATAR_PRESET_LIST.map((a) => a.id),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === '/api/rooms' && method === 'GET') {
+        return new Response(JSON.stringify({ rooms: [roomObj] }), { status: 200 });
+      }
+      if (url.includes(`/api/rooms/${roomId}/messages`) && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            messages: roomMessages,
+            has_more: false,
+            latest_seq: 7,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const mount = render(<App />);
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('Hey there')).toBeInTheDocument();
+        expect(
+          screen.getByText('Consecutive follow-up from peer')
+        ).toBeInTheDocument();
+        expect(screen.getByText(longUnbroken)).toBeInTheDocument();
+        expect(screen.getByTestId('voice-message-player')).toBeInTheDocument();
+        expect(screen.getByTestId('message-image')).toBeInTheDocument();
+        expect(screen.getByTestId('message-gif')).toBeInTheDocument();
+        expect(
+          screen.getByTestId('deleted-message-placeholder')
+        ).toHaveTextContent('This message was deleted');
+      },
+      { timeout: 5000 }
+    );
+
+    // 1. Zero permanently visible action buttons beside messages
+    expect(screen.queryByTestId('reply-message-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('react-message-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('message-menu-btn')).not.toBeInTheDocument();
+
+    // 2. Consecutive peer messages grouped (second has data-grouped="true")
+    const items = screen.getAllByTestId('message-item');
+    const peerItem1 = items.find(
+      (el) => el.getAttribute('data-message-id') === 'm-peer-1'
+    )!;
+    const peerItem2 = items.find(
+      (el) => el.getAttribute('data-message-id') === 'm-peer-2'
+    )!;
+    const ownLongItem = items.find(
+      (el) => el.getAttribute('data-message-id') === 'm-own-long'
+    )!;
+    expect(peerItem1.getAttribute('data-grouped')).toBe('false');
+    expect(peerItem2.getAttribute('data-grouped')).toBe('true');
+
+    // 3. Long text wraps with break-words without horizontal overflow
+    expect(screen.getByText(longUnbroken).className).toContain('break-words');
+
+    const dispatchTouchPointer = (
+      target: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+      coords: { clientX: number; clientY: number; isPrimary?: boolean }
+    ) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(ev, {
+        pointerType: { value: 'touch' },
+        isPrimary: { value: coords.isPrimary ?? true },
+        clientX: { value: coords.clientX },
+        clientY: { value: coords.clientY },
+      });
+      fireEvent(target, ev);
+    };
+
+    // 4. Touch movement beyond threshold (> 10px) prevents accidental long-press activation while scrolling
+    const peerBubble1 = peerItem1.querySelector('[data-testid="message-bubble"]')!;
+    dispatchTouchPointer(peerBubble1, 'pointerdown', {
+      clientX: 100,
+      clientY: 200,
+    });
+    dispatchTouchPointer(peerBubble1, 'pointermove', {
+      clientX: 100,
+      clientY: 220,
+    });
+    await new Promise((r) => setTimeout(r, 540));
+    expect(screen.queryByTestId('message-action-bar')).not.toBeInTheDocument();
+    expect(peerItem1.getAttribute('data-selected')).toBe('false');
+
+    // 5. Scroll event on message log cancels pending long-press
+    const scrollContainer = screen.getByRole('log', {
+      name: 'Conversation messages',
+    });
+    dispatchTouchPointer(peerBubble1, 'pointerdown', {
+      clientX: 100,
+      clientY: 200,
+    });
+    fireEvent.scroll(scrollContainer);
+    await new Promise((r) => setTimeout(r, 540));
+    expect(screen.queryByTestId('message-action-bar')).not.toBeInTheDocument();
+
+    // 6. Real long-press on incoming message selects & highlights ONLY that message and reveals Reply, React, More
+    dispatchTouchPointer(peerBubble1, 'pointerdown', {
+      clientX: 110,
+      clientY: 210,
+    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('message-action-bar')).toBeInTheDocument();
+      },
+      { timeout: 1200 }
+    );
+    dispatchTouchPointer(peerBubble1, 'pointerup', {
+      clientX: 110,
+      clientY: 210,
+    });
+    expect(peerItem1.getAttribute('data-selected')).toBe('true');
+    expect(ownLongItem.getAttribute('data-selected')).toBe('false');
+    expect(screen.getByTestId('reply-message-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('react-message-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('message-menu-btn')).toBeInTheDocument();
+
+    // Clicking React reveals reaction picker; clicking More reveals ONLY Delete for me on incoming message
+    fireEvent.click(screen.getByTestId('react-message-btn'));
+    expect(screen.getByTestId('reaction-picker')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('message-menu-btn'));
+    expect(screen.getByTestId('delete-for-me-btn')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('delete-for-everyone-btn')
+    ).not.toBeInTheDocument();
+
+    // 7. Selecting outgoing message moves highlight & shows Delete for everyone under More
+    const ownBubble = ownLongItem.querySelector('[data-testid="message-bubble"]')!;
+    dispatchTouchPointer(ownBubble, 'pointerdown', {
+      clientX: 220,
+      clientY: 260,
+    });
+    await waitFor(
+      () => {
+        expect(ownLongItem.getAttribute('data-selected')).toBe('true');
+      },
+      { timeout: 1200 }
+    );
+    dispatchTouchPointer(ownBubble, 'pointerup', {
+      clientX: 220,
+      clientY: 260,
+    });
+    expect(peerItem1.getAttribute('data-selected')).toBe('false');
+    fireEvent.click(screen.getByTestId('message-menu-btn'));
+    expect(screen.getByTestId('delete-for-me-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('delete-for-everyone-btn')).toBeInTheDocument();
+
+    // 8. Escape key dismisses menu and clears selection highlight
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('message-action-bar')).not.toBeInTheDocument();
+      expect(ownLongItem.getAttribute('data-selected')).toBe('false');
+    });
+
+    // 9. Outside pointerdown dismisses menu after selection
+    fireEvent.contextMenu(ownBubble);
+    expect(screen.getByTestId('message-action-bar')).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 380));
+    fireEvent.pointerDown(document.body);
+    await waitFor(() => {
+      expect(screen.queryByTestId('message-action-bar')).not.toBeInTheDocument();
+    });
+
+    // 10. Voice play button continues working normally without triggering message action menu
+    const voicePlayBtn = screen.getByTestId('voice-play-btn');
+    dispatchTouchPointer(voicePlayBtn, 'pointerdown', {
+      clientX: 80,
+      clientY: 320,
+    });
+    fireEvent.click(voicePlayBtn);
+    await waitFor(() => {
+      expect(voicePlayBtn).toHaveAttribute('aria-label', 'Pause voice message');
+    });
+    expect(screen.queryByTestId('message-action-bar')).not.toBeInTheDocument();
+
+    // 11. Composer stays inside .safe-bottom-bar above Android safe-area insets
+    const composerFooter = screen
+      .getByTestId('message-input')
+      .closest('footer');
+    expect(composerFooter?.className).toContain('safe-bottom-bar');
+
+    mount.unmount();
+    await purgeAllUserSignalStateV2(userId, 1);
+  }, 15000);
+
+  it('renders Singularity Ignition startup splash during init, exits immediately with zero artificial delay, and respects prefers-reduced-motion', async () => {
+    const cssSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/index.css'),
+      'utf8'
+    );
+    expect(cssSource).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hc-splash-screen[\s\S]*?animation:\s*none\s*!important;/
+    );
+
+    const userId = 'user-splash-test-1';
+    await purgeAllUserSignalStateV2(userId, 1);
+    const keys = await getOrCreateDeviceKeyPair(userId);
+
+    let resolveSession!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url === '/api/session' && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            resolveSession = resolve;
+          });
+        }
+        if (url === '/api/rooms' && method === 'GET') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ rooms: [] }), { status: 200 })
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), { status: 200 })
+        );
+      })
+    );
+
+    // 1. Standard motion: splash renders during loading, exits smoothly right after init finishes
+    const mount1 = render(<App />);
+    expect(screen.getByTestId('startup-splash')).toBeInTheDocument();
+    expect(screen.getByTestId('startup-splash')).toHaveAttribute(
+      'data-exiting',
+      'false'
+    );
+    expect(screen.getByTestId('startup-status-label')).toHaveTextContent(
+      /Initializing anonymous identity/i
+    );
+
+    resolveSession(
+      new Response(
+        JSON.stringify({
+          user: {
+            id: userId,
+            display_name: 'Voyager-Splash',
+            avatar: 'nebula',
+            public_key: keys.publicKeyBase64,
+          },
+          session_token: 'tok-splash-1',
+          avatars: AVATAR_PRESET_LIST.map((a) => a.id),
+        }),
+        { status: 200 }
+      )
+    );
+
+    // Main UI appears immediately when init resolves (no artificial wait), then exiting splash unmounts
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('current-user-name')).toHaveTextContent(
+          'Voyager-Splash'
+        );
+      },
+      { timeout: 3000 }
+    );
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId('startup-splash')).not.toBeInTheDocument();
+      },
+      { timeout: 1000 }
+    );
+    mount1.unmount();
+
+    // 2. prefers-reduced-motion: unmounts splash immediately with zero exit overlay
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('prefers-reduced-motion: reduce'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    try {
+      const mount2 = render(<App />);
+      resolveSession(
+        new Response(
+          JSON.stringify({
+            user: {
+              id: userId,
+              display_name: 'Voyager-Splash',
+              avatar: 'nebula',
+              public_key: keys.publicKeyBase64,
+            },
+            session_token: 'tok-splash-1',
+            avatars: AVATAR_PRESET_LIST.map((a) => a.id),
+          }),
+          { status: 200 }
+        )
+      );
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('current-user-name')).toHaveTextContent(
+            'Voyager-Splash'
+          );
+          expect(screen.queryByTestId('startup-splash')).not.toBeInTheDocument();
+        },
+        { timeout: 3000 }
+      );
+      mount2.unmount();
+    } finally {
+      window.matchMedia = origMatchMedia;
+      await purgeAllUserSignalStateV2(userId, 1);
+    }
+  }, 15000);
 });

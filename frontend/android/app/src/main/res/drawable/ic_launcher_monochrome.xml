@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Approved Monochrome Relativistic Black Hole Emblem (centered inside 66dp adaptive safe zone) -->
+    <group
+        android:pivotX="60"
+        android:pivotY="60"
+        android:rotation="-14"
+        android:scaleX="0.80"
+        android:scaleY="0.80"
+        android:translateX="-6"
+        android:translateY="-6">
+        <!-- Gravitationally Lensed Upper Arch -->
+        <path
+            android:pathData="M40,58 A20,20 0 0,1 80,58"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="4.6"
+            android:strokeLineCap="round" />
+        <!-- Gravitationally Lensed Lower Arch -->
+        <path
+            android:pathData="M44,65 A16.5,16.5 0 0,0 76,65"
+            android:strokeColor="#B8FFFFFF"
+            android:strokeWidth="3.0"
+            android:strokeLineCap="round" />
+        <!-- Relativistic Accretion Disk (Front Crossing Band) -->
+        <path
+            android:pathData="M24,58 C34,68 86,68 96,58"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.0"
+            android:strokeLineCap="round" />
+        <!-- Subtle Inner Accretion Streak -->
+        <path
+            android:pathData="M29,55.5 C39,63.5 81,63.5 91,55.5"
+            android:strokeColor="#99FFFFFF"
+            android:strokeWidth="1.9"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

@@ -13,11 +13,13 @@ import {
   encryptRoomMessageV2,
   evaluatePeerKeyTrust,
   getCachedDecryptedMessageV2,
+  getE2eeStorageKey,
   getOrCreateDeviceKeyPair,
   getPendingOutboxEntriesV2,
   getPeerMinProtocolVersion,
   getRoomSessionInspectionV2,
   initOrLoadSignalBundle,
+  isSignalStorageError,
   parseRatchetEnvelopeHeader,
   purgeAllUserSignalStateV2,
   purgeDeletedMessageFromCacheV2,
@@ -1112,5 +1114,277 @@ describe('Phase 5.1/5.2 E2EE v2 Signal Protocol (X3DH + Double Ratchet)', () => 
         textBody: 'Must never encrypt to rogue device',
       })
     ).rejects.toThrow(/Untrusted or invalid device certificate/);
+  });
+
+  it('restores existing Signal identity idempotently, survives synchronous WebView tx.oncomplete, preserves unreadable keys non-destructively, and bounds stalled Web Locks', async () => {
+    const uid = 'startup-resilience-user-1';
+    await purgeAllUserSignalStateV2(uid, 1);
+
+    // 1. Cold launch initializes identity + 50 OPKs once
+    const cold = await initOrLoadSignalBundle(uid, { deviceId: 1 });
+    expect(cold.identityWasReset).toBe(false);
+    expect(cold.uploadPayload).not.toBeNull();
+    expect(cold.uploadPayload!.one_time_prekeys).toHaveLength(50);
+
+    // 2. Subsequent launches are strictly idempotent (no duplicate identity or OPKs)
+    const warm1 = await initOrLoadSignalBundle(uid, {
+      deviceId: 1,
+      serverIdentityKey: cold.identity.identityKeyB64,
+    });
+    const warm2 = await initOrLoadSignalBundle(uid, {
+      deviceId: 1,
+      serverIdentityKey: cold.identity.identityKeyB64,
+    });
+    expect(warm1.identity.identityKeyB64).toBe(cold.identity.identityKeyB64);
+    expect(warm2.identity.identityKeyB64).toBe(cold.identity.identityKeyB64);
+    expect(warm1.identity.nextOpkId).toBe(cold.identity.nextOpkId);
+    expect(warm2.identity.nextOpkId).toBe(cold.identity.nextOpkId);
+    expect(warm1.identityWasReset).toBe(false);
+    expect(warm1.uploadPayload).toBeNull();
+    expect(warm2.uploadPayload).toBeNull();
+
+    // 3. Simulate Chromium/Android WebView immediate tx.oncomplete on readonly transactions:
+    //    if txDone(tx) were attached after awaiting idbGet/idbGetAll, this would hang forever.
+    const origOpen = indexedDB.open.bind(indexedDB);
+    let sawEarlyComplete = false;
+    const origDbProtoTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function patchedTx(
+      this: IDBDatabase,
+      storeNames: string | Iterable<string>,
+      mode?: IDBTransactionMode
+    ) {
+      const tx = origDbProtoTx.call(this, storeNames, mode);
+      if (mode === 'readonly') {
+        const origObjectStore = tx.objectStore.bind(tx);
+        let pending = 0;
+        tx.objectStore = ((name: string) => {
+          const store = origObjectStore(name);
+          const wrapReq = <R extends IDBRequest>(req: R): R => {
+            pending += 1;
+            req.addEventListener('success', () => {
+              pending -= 1;
+              if (pending === 0 && typeof tx.oncomplete === 'function') {
+                sawEarlyComplete = true;
+                tx.oncomplete(new Event('complete'));
+              }
+            });
+            return req;
+          };
+          const origGet = store.get.bind(store);
+          const origGetAll = store.getAll.bind(store);
+          store.get = ((key: IDBValidKey | IDBKeyRange) =>
+            wrapReq(origGet(key))) as typeof store.get;
+          store.getAll = ((query?: IDBValidKey | IDBKeyRange | null, count?: number) =>
+            wrapReq(origGetAll(query, count))) as typeof store.getAll;
+          return store;
+        }) as typeof tx.objectStore;
+      }
+      return tx;
+    };
+
+    try {
+      const afterImmediateComplete = await initOrLoadSignalBundle(uid, {
+        deviceId: 1,
+        serverIdentityKey: cold.identity.identityKeyB64,
+      });
+      expect(sawEarlyComplete).toBe(true);
+      expect(afterImmediateComplete.identity.identityKeyB64).toBe(
+        cold.identity.identityKeyB64
+      );
+    } finally {
+      IDBDatabase.prototype.transaction = origDbProtoTx;
+    }
+
+    // 4. Non-destructive preservation: if an existing 'self' identity blob cannot be decrypted,
+    //    throw SignalStorageError('identity_decrypt_failed') without regenerating or overwriting it.
+    const tamperedRecord = {
+      id: 'self',
+      ivB64: bytesToBase64(new Uint8Array(12).fill(7)),
+      ctB64: bytesToBase64(new Uint8Array(48).fill(9)),
+    };
+    await new Promise<void>((resolve, reject) => {
+      const req = origOpen(`horizonchat_signal_v2_${uid}`, 1);
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['identity'], 'readwrite');
+        tx.objectStore('identity').put(tamperedRecord);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    let caughtErr: unknown = null;
+    try {
+      await initOrLoadSignalBundle(uid, {
+        deviceId: 1,
+        serverIdentityKey: cold.identity.identityKeyB64,
+      });
+    } catch (e) {
+      caughtErr = e;
+    }
+    expect(isSignalStorageError(caughtErr)).toBe(true);
+    expect((caughtErr as { code?: string }).code).toBe('identity_decrypt_failed');
+
+    // Verify the stored blob was NOT overwritten or wiped
+    const preservedBlob = await new Promise<{ id: string; ctB64: string } | undefined>(
+      (resolve, reject) => {
+        const req = origOpen(`horizonchat_signal_v2_${uid}`, 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(['identity'], 'readonly');
+          const getReq = tx.objectStore('identity').get('self');
+          getReq.onsuccess = () => {
+            const val = getReq.result as { id: string; ctB64: string } | undefined;
+            db.close();
+            resolve(val);
+          };
+          getReq.onerror = () => reject(getReq.error);
+        };
+        req.onerror = () => reject(req.error);
+      }
+    );
+    expect(preservedBlob?.ctB64).toBe(tamperedRecord.ctB64);
+
+    // 5. Bounded Web Lock acquisition timeout: a stalled navigator.locks.request rejects cleanly instead of hanging
+    const origLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: (
+          _name: string,
+          options: { signal?: AbortSignal },
+          _cb: () => Promise<unknown>
+        ) =>
+          new Promise((_resolve, reject) => {
+            options.signal?.addEventListener('abort', () => {
+              const abortErr = new Error('Lock request aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            });
+          }),
+      },
+    });
+    try {
+      let lockErr: unknown = null;
+      try {
+        await withUserCryptoLock(
+          'stalled-lock-user',
+          async () => 'never-reached',
+          60
+        );
+      } catch (e) {
+        lockErr = e;
+      }
+      expect(isSignalStorageError(lockErr)).toBe(true);
+      expect((lockErr as { code?: string }).code).toBe('lock_timeout');
+
+      // 5b. Even if a WebView/mock ignores AbortSignal and invokes the lock callback late,
+      //     withUserCryptoLock MUST NOT execute task() after timing out.
+      let lateTaskExecuted = false;
+      const lateGrantHolder: { fn?: () => void } = {};
+      Object.defineProperty(navigator, 'locks', {
+        configurable: true,
+        value: {
+          request: (
+            _name: string,
+            _options: { signal?: AbortSignal },
+            cb: () => Promise<unknown>
+          ) =>
+            new Promise((resolve, reject) => {
+              lateGrantHolder.fn = () => {
+                cb().then(resolve, reject);
+              };
+            }),
+        },
+      });
+      let lateLockErr: unknown = null;
+      try {
+        await withUserCryptoLock(
+          'late-grant-user',
+          async () => {
+            lateTaskExecuted = true;
+            return 'should-not-run';
+          },
+          40
+        );
+      } catch (e) {
+        lateLockErr = e;
+      }
+      expect(isSignalStorageError(lateLockErr)).toBe(true);
+      expect((lateLockErr as { code?: string }).code).toBe('lock_timeout');
+      lateGrantHolder.fn?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(lateTaskExecuted).toBe(false);
+
+      // 5c. In-process queue serialization: a timed-out waiter MUST NOT allow a later task
+      //     to bypass a still-running holder and execute concurrently.
+      delete (navigator as unknown as { locks?: unknown }).locks;
+      let releaseHolder!: () => void;
+      const events: string[] = [];
+      const holderPromise = withUserCryptoLock(
+        'queue-serialization-user',
+        async () => {
+          events.push('holder:start');
+          await new Promise<void>((resolve) => {
+            releaseHolder = resolve;
+          });
+          events.push('holder:end');
+          return 'holder-done';
+        },
+        500
+      );
+      let waiterErr: unknown = null;
+      try {
+        await withUserCryptoLock(
+          'queue-serialization-user',
+          async () => {
+            events.push('waiter:ran');
+          },
+          30
+        );
+      } catch (e) {
+        waiterErr = e;
+      }
+      expect(isSignalStorageError(waiterErr)).toBe(true);
+      expect((waiterErr as { code?: string }).code).toBe('lock_timeout');
+
+      const retryPromise = withUserCryptoLock(
+        'queue-serialization-user',
+        async () => {
+          events.push('retry:start');
+          return 'retry-done';
+        },
+        500
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      // Retry must still be queued behind the active holder
+      expect(events).toEqual(['holder:start']);
+      releaseHolder();
+      expect(await holderPromise).toBe('holder-done');
+      expect(await retryPromise).toBe('retry-done');
+      expect(events).toEqual(['holder:start', 'holder:end', 'retry:start']);
+
+      // 6. Existing unreadable localStorage device keypair must fail closed and stay untouched
+      const corruptUserId = 'corrupt-device-key-user';
+      const deviceStorageKey = getE2eeStorageKey(corruptUserId);
+      window.localStorage.setItem(deviceStorageKey, '{unreadable-json');
+      await expect(getOrCreateDeviceKeyPair(corruptUserId)).rejects.toThrow(
+        /unreadable/i
+      );
+      expect(window.localStorage.getItem(deviceStorageKey)).toBe(
+        '{unreadable-json'
+      );
+    } finally {
+      if (origLocksDescriptor) {
+        Object.defineProperty(navigator, 'locks', origLocksDescriptor);
+      } else {
+        delete (navigator as unknown as { locks?: unknown }).locks;
+      }
+      await purgeAllUserSignalStateV2(uid, 1);
+    }
   });
 });
