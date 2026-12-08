@@ -1,4 +1,5 @@
 import {
+  CallSessionInfo,
   ChatMessage,
   DeviceCertificateLinkV2,
   MessageReaction,
@@ -1037,6 +1038,45 @@ export async function deleteConversation(
   }>(`/api/rooms/${encodeURIComponent(roomId)}`, {
     method: 'DELETE',
   });
+}
+
+export async function fetchCallIceServers(): Promise<{
+  ice_servers: RTCIceServer[];
+  turn_configured: boolean;
+  ttl_seconds: number;
+}> {
+  return apiRequest<{
+    ice_servers: RTCIceServer[];
+    turn_configured: boolean;
+    ttl_seconds: number;
+  }>('/api/calls/ice-servers');
+}
+
+export async function fetchActiveCall(): Promise<{
+  call: CallSessionInfo | null;
+}> {
+  return apiRequest<{ call: CallSessionInfo | null }>('/api/calls/active');
+}
+
+export function buildUserWebSocketUrl(): string {
+  const rawWsBase =
+    (import.meta.env.VITE_WS_BASE_URL as string | undefined)?.trim() || '';
+  if (rawWsBase) {
+    const normalizedWsBase = rawWsBase
+      .replace(/^http:/i, 'ws:')
+      .replace(/^https:/i, 'wss:')
+      .replace(/\/+$/, '');
+    return `${normalizedWsBase}/ws/user`;
+  }
+  if (/^https?:\/\//i.test(API_BASE_URL)) {
+    const derivedWsBase = API_BASE_URL.replace(/^http:/i, 'ws:').replace(
+      /^https:/i,
+      'wss:'
+    );
+    return `${derivedWsBase}/ws/user`;
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws/user`;
 }
 
 export function buildRoomWebSocketUrl(roomId: string): string {

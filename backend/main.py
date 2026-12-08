@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -36,6 +37,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from .calling import (
+    CallManager,
+    build_ice_servers_for_user,
+    validate_ice_candidate_payload,
+    validate_sdp_payload,
+)
 from .database import (
     ALLOWED_REACTION_EMOJIS,
     AVATAR_PRESETS,
@@ -1412,6 +1419,74 @@ class FcmPushNotifier:
         self._access_token_expires_at = now + max(300.0, expires_in)
         return access_token
 
+    @staticmethod
+    def build_incoming_call_payload(fcm_token: str) -> dict[str, Any]:
+        """
+        Construct a strictly content-free FCM HTTP v1 incoming-call alert.
+        NEVER include caller identity, room_id, call_id, SDP, or encryption keys.
+        """
+        return {
+            "message": {
+                "token": fcm_token,
+                "notification": {
+                    "title": "HorizonChat",
+                    "body": "Incoming voice call",
+                },
+                "data": {
+                    "event": "incoming_call",
+                },
+                "android": {
+                    "priority": "HIGH",
+                    "ttl": "45s",
+                    "collapse_key": "horizonchat_incoming_call",
+                    "notification": {
+                        "channel_id": "horizonchat_calls",
+                        "tag": "horizonchat_incoming_call",
+                        "visibility": "PRIVATE",
+                        "sound": "default",
+                    },
+                },
+            }
+        }
+
+    async def send_incoming_call_push(self, fcm_token: str) -> str:
+        """Send a high-priority content-free 'Incoming voice call' FCM notification."""
+        if not self.is_configured() or not self._project_id:
+            return "disabled"
+
+        payload = self.build_incoming_call_payload(fcm_token)
+        url = f"https://fcm.googleapis.com/v1/projects/{self._project_id}/messages:send"
+        try:
+            async with httpx.AsyncClient(
+                timeout=8.0, transport=self._transport
+            ) as client:
+                access_token = await self._get_access_token(client)
+                if not access_token:
+                    return "error"
+                resp = await client.post(
+                    url,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                if resp.status_code == 200:
+                    return "sent"
+                if resp.status_code in (404, 410):
+                    return "unregistered"
+                if resp.status_code == 400:
+                    try:
+                        err_text = json.dumps(resp.json())
+                        if "UNREGISTERED" in err_text or "registration token" in err_text.lower():
+                            return "unregistered"
+                    except Exception:
+                        pass
+                return "error"
+        except Exception as exc:
+            logger.warning("FCM call push dispatch error: %s", exc.__class__.__name__)
+            return "error"
+
     async def send_new_message_push(self, fcm_token: str) -> str:
         """
         Send a generic content-free 'New message' notification to a single FCM token.
@@ -1668,6 +1743,54 @@ class WebPushNotifier:
         )
         return header + ciphertext
 
+    async def send_incoming_call_push(self, subscription: dict[str, Any]) -> str:
+        """Send a content-free 'Incoming voice call' Web Push notification."""
+        if not self.is_configured():
+            return "disabled"
+
+        endpoint = str(subscription.get("endpoint") or "").strip()
+        p256dh = str(subscription.get("p256dh") or "").strip()
+        auth = str(subscription.get("auth") or "").strip()
+        if not endpoint or not p256dh or not auth:
+            return "error"
+
+        try:
+            payload_bytes = json.dumps(
+                {
+                    "title": "HorizonChat",
+                    "body": "Incoming voice call",
+                    "event": "incoming_call",
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            encrypted_body = self.encrypt_rfc8291_aes128gcm(
+                payload_bytes, p256dh, auth
+            )
+            vapid_auth = self._build_vapid_authorization_header(endpoint)
+            async with httpx.AsyncClient(
+                timeout=8.0, transport=self._transport
+            ) as client:
+                resp = await client.post(
+                    endpoint,
+                    content=encrypted_body,
+                    headers={
+                        "Authorization": vapid_auth,
+                        "Content-Type": "application/octet-stream",
+                        "Content-Encoding": "aes128gcm",
+                        "TTL": "45",
+                        "Urgency": "high",
+                        "Topic": "horizonchat-incoming-call",
+                    },
+                )
+                if resp.status_code in (200, 201, 202):
+                    return "sent"
+                if resp.status_code in (404, 410):
+                    return "unregistered"
+                return "error"
+        except Exception as exc:
+            logger.warning("Web Push call dispatch error: %s", exc.__class__.__name__)
+            return "error"
+
     async def send_new_message_push(self, subscription: dict[str, Any]) -> str:
         """
         Send a generic content-free 'New message' Web Push notification to a single subscription.
@@ -1720,13 +1843,122 @@ class WebPushNotifier:
 
 
 class ConnectionManager:
-    """Manages active WebSocket connections per room and tracks online presence."""
+    """Manages active WebSocket connections per room, user-level signaling sockets, and online presence."""
 
     def __init__(self) -> None:
         # room_id -> list of (websocket, user_id)
         self.room_connections: dict[str, list[tuple[WebSocket, str]]] = defaultdict(list)
+        # user_id -> list of user-level signaling websockets (/ws/user)
+        self.user_connections: dict[str, list[WebSocket]] = defaultdict(list)
         # websocket -> (user_id, device_id)
         self.ws_devices: dict[WebSocket, tuple[str, int]] = {}
+
+    async def connect_user(
+        self,
+        websocket: WebSocket,
+        user_id: str,
+        subprotocol: str | None = None,
+        device_id: int = 1,
+    ) -> None:
+        await websocket.accept(subprotocol=subprotocol)
+        conns = self.user_connections[user_id]
+        if len(conns) >= MAX_SOCKETS_PER_USER_ROOM * 2:
+            oldest_ws = conns[0]
+            self.disconnect_user_socket(user_id, oldest_ws)
+            try:
+                await oldest_ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            except Exception:
+                pass
+        self.user_connections[user_id].append(websocket)
+        self.ws_devices[websocket] = (user_id, int(device_id))
+
+    def disconnect_user_socket(self, user_id: str, websocket: WebSocket) -> None:
+        conns = self.user_connections.get(user_id, [])
+        self.user_connections[user_id] = [ws for ws in conns if ws is not websocket]
+        if not self.user_connections[user_id]:
+            self.user_connections.pop(user_id, None)
+        self.ws_devices.pop(websocket, None)
+
+    def has_active_device_socket(self, user_id: str, device_id: int) -> bool:
+        target_did = int(device_id)
+        for ws in self.user_connections.get(user_id, []):
+            _, ws_did = self.ws_devices.get(ws, (user_id, 1))
+            if ws_did == target_did:
+                return True
+        for conns in self.room_connections.values():
+            for ws, uid in conns:
+                if uid == user_id:
+                    _, ws_did = self.ws_devices.get(ws, (uid, 1))
+                    if ws_did == target_did:
+                        return True
+        return False
+
+    def get_online_signaling_devices_for_user(self, user_id: str) -> set[int]:
+        devices: set[int] = set()
+        for ws in self.user_connections.get(user_id, []):
+            _, ws_did = self.ws_devices.get(ws, (user_id, 1))
+            devices.add(int(ws_did))
+        for conns in self.room_connections.values():
+            for ws, uid in conns:
+                if uid == user_id:
+                    _, ws_did = self.ws_devices.get(ws, (uid, 1))
+                    devices.add(int(ws_did))
+        return devices
+
+    async def send_call_event_to_device(
+        self, user_id: str, device_id: int, payload: dict[str, Any]
+    ) -> bool:
+        """
+        Deliver a call signaling payload once to a specific (user_id, device_id),
+        preferring its /ws/user socket and falling back to an open /ws/{room_id} socket.
+        """
+        target_did = int(device_id)
+        stale_user_ws: list[WebSocket] = []
+        for ws in list(self.user_connections.get(user_id, [])):
+            _, ws_did = self.ws_devices.get(ws, (user_id, 1))
+            if ws_did == target_did:
+                try:
+                    await ws.send_json(payload)
+                    return True
+                except Exception:
+                    stale_user_ws.append(ws)
+        for ws in stale_user_ws:
+            self.disconnect_user_socket(user_id, ws)
+
+        for room_id, conns in list(self.room_connections.items()):
+            stale_room_ws: list[WebSocket] = []
+            delivered = False
+            for ws, uid in list(conns):
+                if uid == user_id:
+                    _, ws_did = self.ws_devices.get(ws, (uid, 1))
+                    if ws_did == target_did:
+                        try:
+                            await ws.send_json(payload)
+                            delivered = True
+                            break
+                        except Exception:
+                            stale_room_ws.append(ws)
+            for ws in stale_room_ws:
+                self.disconnect(room_id, ws)
+            if delivered:
+                return True
+        return False
+
+    async def send_call_event_to_user(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        exclude_device_id: int | None = None,
+    ) -> int:
+        """Deliver a call signaling payload once to each online device of user_id."""
+        delivered_count = 0
+        for did in sorted(self.get_online_signaling_devices_for_user(user_id)):
+            if exclude_device_id is not None and did == int(exclude_device_id):
+                continue
+            if await self.send_call_event_to_device(user_id, did, payload):
+                delivered_count += 1
+        return delivered_count
 
     async def connect(
         self,
@@ -1833,6 +2065,12 @@ class ConnectionManager:
 
     async def disconnect_user(self, user_id: str) -> None:
         """Close and remove all active WebSocket connections for a given user_id."""
+        for ws in list(self.user_connections.get(user_id, [])):
+            self.disconnect_user_socket(user_id, ws)
+            try:
+                await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            except Exception:
+                pass
         for room_id, conns in list(self.room_connections.items()):
             for ws, uid in list(conns):
                 if uid == user_id:
@@ -1845,6 +2083,14 @@ class ConnectionManager:
     async def disconnect_device(self, user_id: str, device_id: int) -> None:
         """Close and remove active WebSocket connections for a specific (user_id, device_id)."""
         target_did = int(device_id)
+        for ws in list(self.user_connections.get(user_id, [])):
+            _, ws_did = self.ws_devices.get(ws, (user_id, 1))
+            if ws_did == target_did:
+                self.disconnect_user_socket(user_id, ws)
+                try:
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+                except Exception:
+                    pass
         for room_id, conns in list(self.room_connections.items()):
             for ws, uid in list(conns):
                 if uid == user_id:
@@ -1858,6 +2104,13 @@ class ConnectionManager:
 
     async def close_all(self, code: int = status.WS_1001_GOING_AWAY) -> None:
         """Gracefully close all active WebSocket connections on server shutdown."""
+        for uid, conns in list(self.user_connections.items()):
+            for ws in list(conns):
+                self.disconnect_user_socket(uid, ws)
+                try:
+                    await ws.close(code=code)
+                except Exception:
+                    pass
         for room_id, conns in list(self.room_connections.items()):
             for ws, _ in list(conns):
                 self.disconnect(room_id, ws)
@@ -1888,9 +2141,23 @@ def extract_ws_token_and_subprotocol(
     return header_token, subprotocol
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(
+    db_path: str | None = None,
+    *,
+    call_disconnect_grace_seconds: float | None = None,
+) -> FastAPI:
     db = Database(db_path) if db_path else Database()
     manager = ConnectionManager()
+    call_manager = CallManager()
+    if call_disconnect_grace_seconds is None:
+        try:
+            raw_grace = os.environ.get("HORIZON_CALL_DISCONNECT_GRACE_SECONDS", "25.0").strip()
+            active_disconnect_grace_seconds = max(0.0, min(float(raw_grace), 60.0))
+        except ValueError:
+            active_disconnect_grace_seconds = 25.0
+    else:
+        active_disconnect_grace_seconds = max(0.0, float(call_disconnect_grace_seconds))
+    pending_disconnect_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
     rate_limiter = SlidingWindowRateLimiter()
     fcm_notifier = FcmPushNotifier()
     web_push_notifier = WebPushNotifier()
@@ -1916,6 +2183,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         try:
             yield
         finally:
+            for task in list(pending_disconnect_tasks.values()):
+                task.cancel()
+            pending_disconnect_tasks.clear()
             await manager.close_all()
             db.checkpoint()
             logger.info("HorizonChat backend shutdown complete (WebSockets closed, WAL checkpointed).")
@@ -1951,7 +2221,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = DEFAULT_CSP_POLICY
         response.headers["Permissions-Policy"] = (
-            "camera=(), geolocation=(), microphone=(self), payment=(), usb=(), focus-without-user-activation=()"
+            "camera=(), geolocation=(), microphone=(self), display-capture=(self), payment=(), usb=(), focus-without-user-activation=()"
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
@@ -2182,7 +2452,33 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "push_enabled": fcm_ok or web_ok,
             "fcm_push_enabled": fcm_ok,
             "web_push_enabled": web_ok,
+            "calling_enabled": True,
+            "turn_configured": bool(build_ice_servers_for_user("health-check")["turn_configured"]),
         }
+
+    @app.get("/api/calls/ice-servers")
+    def get_call_ice_servers(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """Return STUN and ephemeral HMAC TURN ICE server configuration for the authenticated user."""
+        if not rate_limiter.allow(
+            f"call_ice:{user['id']}", max_events=30, window_seconds=60.0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="ICE configuration rate limit exceeded. Please wait a moment.",
+            )
+        return build_ice_servers_for_user(user["id"])
+
+    @app.get("/api/calls/active")
+    def get_active_call_for_session(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """Return any active or ringing call involving the authenticated user (e.g. after push wake)."""
+        session = call_manager.get_active_call_for_user(user["id"])
+        if not session or not db.is_room_member(session.room_id, user["id"]):
+            return {"call": None}
+        return {"call": session.to_public_dict()}
 
     @app.get("/api/push/vapid-public-key")
     def get_vapid_public_key() -> dict[str, Any]:
@@ -3522,6 +3818,713 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "deleted_at": deleted_at,
         }
 
+    async def dispatch_incoming_call_push_notifications(
+        room_id: str,
+        caller_id: str,
+    ) -> int:
+        """Send content-free 'Incoming voice call' push alerts to offline devices of the callee."""
+        fcm_ready = fcm_notifier.is_configured()
+        web_ready = web_push_notifier.is_configured()
+        if not fcm_ready and not web_ready:
+            return 0
+
+        notified_devices: set[tuple[str, int]] = set()
+        sent_count = 0
+
+        if fcm_ready:
+            fcm_targets = db.get_room_recipient_push_targets(room_id, caller_id)
+            for target in fcm_targets:
+                t_uid = str(target["user_id"])
+                t_did = int(target["device_id"])
+                if manager.has_active_device_socket(t_uid, t_did):
+                    continue
+                notified_devices.add((t_uid, t_did))
+                outcome = await fcm_notifier.send_incoming_call_push(target["fcm_token"])
+                if outcome == "sent":
+                    sent_count += 1
+                elif outcome == "unregistered":
+                    db.delete_push_token_by_value(target["fcm_token"])
+
+        if web_ready:
+            web_targets = db.get_room_recipient_web_push_targets(room_id, caller_id)
+            for target in web_targets:
+                t_uid = str(target["user_id"])
+                t_did = int(target["device_id"])
+                if (t_uid, t_did) in notified_devices or manager.has_active_device_socket(t_uid, t_did):
+                    continue
+                notified_devices.add((t_uid, t_did))
+                outcome = await web_push_notifier.send_incoming_call_push(target)
+                if outcome == "sent":
+                    sent_count += 1
+                elif outcome == "unregistered":
+                    db.delete_web_push_subscription_by_endpoint(target["endpoint"])
+
+        return sent_count
+
+    async def notify_expired_ringing_calls() -> None:
+        expired = call_manager.prune_expired_ringing()
+        for session in expired:
+            cancel_call_disconnect_timers(session)
+            payload = {
+                "type": "call_ended",
+                "call_id": session.call_id,
+                "room_id": session.room_id,
+                "reason": "no_answer",
+            }
+            if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
+                await manager.send_call_event_to_device(
+                    session.caller_id, session.caller_device_id, payload
+                )
+            else:
+                call_manager.record_ended_for_device(
+                    session.caller_id, session.caller_device_id, payload
+                )
+            await manager.send_call_event_to_user(session.callee_id, payload)
+
+    async def handle_call_signal_event(
+        websocket: WebSocket,
+        user: dict[str, Any],
+        data: dict[str, Any],
+        *,
+        default_room_id: str | None = None,
+    ) -> bool:
+        """
+        Handle authenticated WebRTC 1-to-1 call signaling events.
+        Returns True if msg_type was a call event (handled), False otherwise.
+        """
+        msg_type = data.get("type")
+        if msg_type not in (
+            "call_invite",
+            "call_accept",
+            "call_reject",
+            "call_cancel",
+            "call_offer",
+            "call_answer",
+            "call_ice",
+            "call_screen_state",
+            "call_end",
+        ):
+            return False
+
+        await notify_expired_ringing_calls()
+        user_id = str(user["id"])
+        device_id = int(user.get("device_id", 1))
+
+        # Higher rate cap for trickle ICE candidates; tighter cap for call lifecycle events
+        is_ice = msg_type == "call_ice"
+        if not rate_limiter.allow(
+            f"ws_call_{'ice' if is_ice else 'ctrl'}:{user_id}",
+            max_events=200 if is_ice else 40,
+            window_seconds=10.0,
+        ):
+            await websocket.send_json(
+                {"type": "error", "message": "Call signaling rate limit exceeded."}
+            )
+            return True
+
+        if msg_type == "call_invite":
+            raw_room_id = data.get("room_id") or default_room_id
+            if not isinstance(raw_room_id, str) or not raw_room_id.strip():
+                await websocket.send_json(
+                    {"type": "error", "message": "Valid room_id is required to start a call."}
+                )
+                return True
+            target_room_id = raw_room_id.strip()
+            if not db.is_room_member(target_room_id, user_id):
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not authorized to call in this conversation."}
+                )
+                return True
+
+            members = db.get_room_members(target_room_id)
+            peer = next((m for m in members if str(m["id"]) != user_id), None)
+            if not peer:
+                await websocket.send_json(
+                    {"type": "error", "message": "No other participant has joined this conversation yet."}
+                )
+                return True
+
+            caller_record = db.get_user_by_id(user_id) or user
+            session, err = call_manager.create_invite(
+                room_id=target_room_id,
+                caller=caller_record,
+                caller_device_id=device_id,
+                callee=peer,
+                created_at_iso=utc_now_iso(),
+            )
+            if err == "glare_accepted" and session:
+                accepted_payload = {
+                    "type": "call_accepted",
+                    "call_id": session.call_id,
+                    "room_id": session.room_id,
+                    "call": session.to_public_dict(),
+                }
+                await websocket.send_json(accepted_payload)
+                await manager.send_call_event_to_device(
+                    session.caller_id, session.caller_device_id, accepted_payload
+                )
+                await manager.send_call_event_to_user(
+                    session.callee_id,
+                    {
+                        "type": "call_answered_elsewhere",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                    },
+                    exclude_device_id=device_id,
+                )
+                return True
+            if err == "caller_busy":
+                await websocket.send_json(
+                    {"type": "call_busy", "room_id": target_room_id, "reason": "caller_busy"}
+                )
+                return True
+            if err == "callee_busy":
+                await websocket.send_json(
+                    {"type": "call_busy", "room_id": target_room_id, "reason": "callee_busy"}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "error", "message": "Unable to start call."}
+                )
+                return True
+
+            await websocket.send_json(
+                {
+                    "type": "call_ringing",
+                    "call": session.to_public_dict(),
+                }
+            )
+            await manager.send_call_event_to_user(
+                session.callee_id,
+                {
+                    "type": "call_incoming",
+                    "call": session.to_public_dict(),
+                },
+            )
+            await dispatch_incoming_call_push_notifications(
+                room_id=target_room_id,
+                caller_id=user_id,
+            )
+            return True
+
+        raw_call_id = data.get("call_id")
+        if not isinstance(raw_call_id, str) or not raw_call_id.strip():
+            await websocket.send_json(
+                {"type": "error", "message": "Valid call_id is required."}
+            )
+            return True
+        call_id = raw_call_id.strip()
+
+        if msg_type == "call_accept":
+            existing = call_manager.get_call(call_id)
+            if not existing:
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "not_found"}
+                )
+                return True
+            if existing.callee_id != user_id:
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to accept this call."}
+                )
+                return True
+            if not db.is_room_member(existing.room_id, user_id):
+                revoked_session, _ = call_manager.reject_call(call_id, user_id)
+                if revoked_session:
+                    await manager.send_call_event_to_device(
+                        revoked_session.caller_id,
+                        revoked_session.caller_device_id,
+                        {
+                            "type": "call_ended",
+                            "call_id": revoked_session.call_id,
+                            "room_id": revoked_session.room_id,
+                            "reason": "declined",
+                        },
+                    )
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not a member of this conversation."}
+                )
+                return True
+
+            session, err = call_manager.accept_call(
+                call_id, user_id, device_id, answered_at_iso=utc_now_iso()
+            )
+            if err == "not_found":
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "not_found"}
+                )
+                return True
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to accept this call."}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "error", "message": "Call is no longer ringing."}
+                )
+                return True
+
+            accepted_payload = {
+                "type": "call_accepted",
+                "call_id": session.call_id,
+                "room_id": session.room_id,
+                "call": session.to_public_dict(),
+            }
+            await websocket.send_json(accepted_payload)
+            await manager.send_call_event_to_device(
+                session.caller_id, session.caller_device_id, accepted_payload
+            )
+            await manager.send_call_event_to_user(
+                session.callee_id,
+                {
+                    "type": "call_answered_elsewhere",
+                    "call_id": session.call_id,
+                    "room_id": session.room_id,
+                },
+                exclude_device_id=device_id,
+            )
+            return True
+
+        if msg_type == "call_reject":
+            session, err = call_manager.reject_call(call_id, user_id)
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to reject this call."}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "not_found"}
+                )
+                return True
+
+            cancel_call_disconnect_timers(session)
+            reason = "declined"
+            raw_reason = data.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip() in ("declined", "busy"):
+                reason = raw_reason.strip()
+
+            ended_payload = {
+                "type": "call_ended",
+                "call_id": session.call_id,
+                "room_id": session.room_id,
+                "reason": reason,
+                "ended_by": user_id,
+            }
+            if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
+                await manager.send_call_event_to_device(
+                    session.caller_id, session.caller_device_id, ended_payload
+                )
+            else:
+                call_manager.record_ended_for_device(
+                    session.caller_id, session.caller_device_id, ended_payload
+                )
+            await manager.send_call_event_to_user(session.callee_id, ended_payload)
+            return True
+
+        if msg_type == "call_cancel":
+            session, err = call_manager.cancel_call(call_id, user_id, device_id)
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to cancel this call."}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "not_found"}
+                )
+                return True
+
+            cancel_call_disconnect_timers(session)
+            ended_payload = {
+                "type": "call_ended",
+                "call_id": session.call_id,
+                "room_id": session.room_id,
+                "reason": "cancelled",
+                "ended_by": user_id,
+            }
+            await websocket.send_json(ended_payload)
+            await manager.send_call_event_to_user(session.callee_id, ended_payload)
+            return True
+
+        if msg_type == "call_end":
+            session, err = call_manager.end_call(call_id, user_id, device_id)
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to end this call."}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "ended"}
+                )
+                return True
+
+            cancel_call_disconnect_timers(session)
+            raw_reason = data.get("reason")
+            reason = (
+                raw_reason.strip()
+                if isinstance(raw_reason, str)
+                and raw_reason.strip() in ("hangup", "failed", "timeout", "declined", "cancelled")
+                else "hangup"
+            )
+            ended_payload = {
+                "type": "call_ended",
+                "call_id": session.call_id,
+                "room_id": session.room_id,
+                "reason": reason,
+                "ended_by": user_id,
+            }
+            if manager.has_active_device_socket(session.caller_id, session.caller_device_id):
+                await manager.send_call_event_to_device(
+                    session.caller_id, session.caller_device_id, ended_payload
+                )
+            else:
+                call_manager.record_ended_for_device(
+                    session.caller_id, session.caller_device_id, ended_payload
+                )
+            if session.callee_device_id is not None:
+                if manager.has_active_device_socket(session.callee_id, session.callee_device_id):
+                    await manager.send_call_event_to_device(
+                        session.callee_id, session.callee_device_id, ended_payload
+                    )
+                else:
+                    call_manager.record_ended_for_device(
+                        session.callee_id, session.callee_device_id, ended_payload
+                    )
+            else:
+                await manager.send_call_event_to_user(session.callee_id, ended_payload)
+            return True
+
+        if msg_type in ("call_offer", "call_answer"):
+            session, err = call_manager.authorize_media_signal(call_id, user_id, device_id)
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to signal on this call."}
+                )
+                return True
+            if err or not session:
+                await websocket.send_json(
+                    {"type": "call_ended", "call_id": call_id, "reason": "not_found"}
+                )
+                return True
+            if not db.is_room_member(session.room_id, user_id):
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not a member of this conversation."}
+                )
+                return True
+
+            expected = "offer" if msg_type == "call_offer" else "answer"
+            peer_uid, peer_did = session.peer_endpoint_for(user_id)
+            if peer_did is None:
+                await websocket.send_json(
+                    {"type": "error", "message": "Call peer device is not bound yet."}
+                )
+                return True
+            sender_is_sharing = session.screen_share_owner_id == user_id
+            peer_is_sharing = session.screen_share_owner_id == peer_uid
+            allow_video_mline = (session.screen_share_owner_id is not None) or session.has_video_mline
+            valid_sdp, sdp_err = validate_sdp_payload(
+                data.get("sdp"),
+                expected_type=expected,
+                allow_video_mline=allow_video_mline,
+                allow_video_send=sender_is_sharing,
+                allow_video_recv=peer_is_sharing,
+            )
+            if sdp_err or not valid_sdp:
+                await websocket.send_json(
+                    {"type": "error", "message": sdp_err or "Invalid SDP payload."}
+                )
+                return True
+
+            await manager.send_call_event_to_device(
+                peer_uid,
+                peer_did,
+                {
+                    "type": msg_type,
+                    "call_id": session.call_id,
+                    "room_id": session.room_id,
+                    "from_user_id": user_id,
+                    "sdp": valid_sdp,
+                    # Strictly derive forwarded screen_share flag from authoritative server state
+                    "screen_share": sender_is_sharing,
+                    "renegotiate": bool(data.get("renegotiate")),
+                },
+            )
+            return True
+
+        if msg_type == "call_ice":
+            session, err = call_manager.authorize_media_signal(call_id, user_id, device_id)
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to send ICE candidates on this call."}
+                )
+                return True
+            if err or not session:
+                return True
+            if not db.is_room_member(session.room_id, user_id):
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not a member of this conversation."}
+                )
+                return True
+            valid_cand, cand_err = validate_ice_candidate_payload(data.get("candidate"))
+            if cand_err or not valid_cand:
+                await websocket.send_json(
+                    {"type": "error", "message": cand_err or "Invalid ICE candidate."}
+                )
+                return True
+            peer_uid, peer_did = session.peer_endpoint_for(user_id)
+            if peer_did is not None:
+                await manager.send_call_event_to_device(
+                    peer_uid,
+                    peer_did,
+                    {
+                        "type": "call_ice",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                        "from_user_id": user_id,
+                        "candidate": valid_cand,
+                    },
+                )
+            return True
+
+        if msg_type == "call_screen_state":
+            sharing = bool(data.get("sharing"))
+            existing_screen = call_manager.get_call(call_id)
+            if existing_screen and not db.is_room_member(existing_screen.room_id, user_id):
+                await websocket.send_json(
+                    {"type": "error", "message": "You are not a member of this conversation."}
+                )
+                return True
+            session, err = call_manager.set_screen_share_state(
+                call_id, user_id, device_id, sharing
+            )
+            if err == "forbidden":
+                await websocket.send_json(
+                    {"type": "error", "message": "Not authorized to update screen sharing state."}
+                )
+                return True
+            if err == "screen_share_busy" and session:
+                await websocket.send_json(
+                    {
+                        "type": "call_screen_state_rejected",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                        "action": "start",
+                        "reason": "already_active",
+                        "owner_user_id": session.screen_share_owner_id,
+                        "message": "Another participant is already sharing their screen.",
+                    }
+                )
+                return True
+            if err == "not_screen_share_owner" and session:
+                await websocket.send_json(
+                    {
+                        "type": "call_screen_state_rejected",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                        "action": "stop",
+                        "reason": "not_owner",
+                        "owner_user_id": session.screen_share_owner_id,
+                        "message": "Only the participant who started screen sharing can stop it.",
+                    }
+                )
+                return True
+            if err == "no_active_screen_share" or err or not session:
+                return True
+            peer_uid, peer_did = session.peer_endpoint_for(user_id)
+            if peer_did is not None:
+                await manager.send_call_event_to_device(
+                    peer_uid,
+                    peer_did,
+                    {
+                        "type": "call_screen_state",
+                        "call_id": session.call_id,
+                        "room_id": session.room_id,
+                        "from_user_id": user_id,
+                        "owner_user_id": session.screen_share_owner_id,
+                        "sharing": sharing,
+                    },
+                )
+            return True
+
+        return False
+
+    def cancel_pending_device_disconnect(user_id: str, device_id: int) -> None:
+        task = pending_disconnect_tasks.pop((user_id, int(device_id)), None)
+        if task and not task.done():
+            task.cancel()
+
+    def cancel_call_disconnect_timers(session: Any) -> None:
+        cancel_pending_device_disconnect(session.caller_id, session.caller_device_id)
+        if session.callee_device_id is not None:
+            cancel_pending_device_disconnect(session.callee_id, session.callee_device_id)
+
+    async def finalize_device_disconnect(
+        user_id: str,
+        device_id: int,
+        *,
+        expected_call_id: str | None = None,
+    ) -> None:
+        if manager.has_active_device_socket(user_id, device_id):
+            return
+        ended_session = call_manager.handle_device_disconnect(
+            user_id, device_id, expected_call_id=expected_call_id
+        )
+        if not ended_session:
+            return
+        cancel_call_disconnect_timers(ended_session)
+        ended_payload = {
+            "type": "call_ended",
+            "call_id": ended_session.call_id,
+            "room_id": ended_session.room_id,
+            "reason": "peer_disconnected",
+            "ended_by": user_id,
+        }
+        # Notify the disconnected device too as soon as it reconnects so it never stays stuck in reconnecting
+        call_manager.record_ended_for_device(user_id, device_id, ended_payload)
+        peer_uid, peer_did = ended_session.peer_endpoint_for(user_id)
+        if peer_did is not None:
+            if manager.has_active_device_socket(peer_uid, peer_did):
+                await manager.send_call_event_to_device(peer_uid, peer_did, ended_payload)
+            else:
+                call_manager.record_ended_for_device(peer_uid, peer_did, ended_payload)
+        else:
+            await manager.send_call_event_to_user(peer_uid, ended_payload)
+
+    async def cleanup_call_if_device_offline(user_id: str, device_id: int) -> None:
+        if manager.has_active_device_socket(user_id, device_id):
+            return
+        session = call_manager.get_active_call_for_user(user_id)
+        if not session:
+            return
+        did = int(device_id)
+        target_call_id = session.call_id
+        # If caller drops while still ringing, stop ringing callee immediately.
+        if session.state == "ringing" and session.caller_id == user_id and session.caller_device_id == did:
+            await finalize_device_disconnect(user_id, did, expected_call_id=target_call_id)
+            return
+        # For active calls, allow a reconnect grace period (default 25s > client 18s ICE window)
+        # so Wi-Fi <-> cellular handoff can reconnect /ws/user and complete WebRTC ICE restart.
+        if session.state == "active" and session.is_bound_endpoint(user_id, did):
+            if active_disconnect_grace_seconds <= 0.0:
+                await finalize_device_disconnect(user_id, did, expected_call_id=target_call_id)
+                return
+            key = (user_id, did)
+            cancel_pending_device_disconnect(user_id, did)
+
+            async def _delayed_cleanup() -> None:
+                try:
+                    await asyncio.sleep(active_disconnect_grace_seconds)
+                    if pending_disconnect_tasks.get(key) is asyncio.current_task():
+                        pending_disconnect_tasks.pop(key, None)
+                    await finalize_device_disconnect(
+                        user_id, did, expected_call_id=target_call_id
+                    )
+                except asyncio.CancelledError:
+                    return
+
+            pending_disconnect_tasks[key] = asyncio.create_task(_delayed_cleanup())
+
+    @app.websocket("/ws/user")
+    async def websocket_user_endpoint(
+        websocket: WebSocket,
+        token: str | None = Query(default=None),
+    ) -> None:
+        """
+        Authenticated user-level signaling WebSocket so incoming 1-to-1 calls ring
+        immediately even when the recipient is on Home or viewing another conversation.
+        """
+        origin = websocket.headers.get("origin")
+        require_ws_origin = (
+            os.environ.get("HORIZON_ENV", "").strip().lower() == "production"
+            or os.environ.get("HORIZON_REQUIRE_WS_ORIGIN", "").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        if require_ws_origin and (not origin or origin == "http://testserver"):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        if origin and origin != "http://testserver":
+            allowed_origins = [o.rstrip("/") for o in get_allowed_origins()]
+            if origin.rstrip("/") not in allowed_origins:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+        client_ip = resolve_client_ip(websocket)
+        if not rate_limiter.allow(
+            f"ws_connect:{client_ip}", max_events=40, window_seconds=60.0
+        ):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        resolved_token, subprotocol = extract_ws_token_and_subprotocol(websocket, token)
+        user = db.get_user_by_token(resolved_token)
+        if not user:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        user_id = str(user["id"])
+        device_id = int(user.get("device_id", 1))
+        cancel_pending_device_disconnect(user_id, device_id)
+        await manager.connect_user(
+            websocket,
+            user_id,
+            subprotocol=subprotocol,
+            device_id=device_id,
+        )
+
+        # Deliver any missed call_ended events for calls terminated while this device was offline.
+        for missed_ended in call_manager.consume_ended_for_device(user_id, device_id):
+            try:
+                await websocket.send_json(missed_ended)
+            except Exception:
+                break
+
+        # If a ringing call is already waiting for this user (e.g. opened from push notification), deliver it immediately.
+        pending = call_manager.get_active_call_for_user(user_id)
+        if pending and pending.state == "ringing" and pending.callee_id == user_id:
+            try:
+                await websocket.send_json(
+                    {
+                        "type": "call_incoming",
+                        "call": pending.to_public_dict(),
+                    }
+                )
+            except Exception:
+                pass
+
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                if len(raw_text) > 80_000:
+                    await websocket.send_json(
+                        {"type": "error", "message": "Signaling frame exceeds maximum size."}
+                    )
+                    continue
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    await websocket.send_json(
+                        {"type": "error", "message": "Malformed JSON payload."}
+                    )
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if data.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
+                    continue
+                handled = await handle_call_signal_event(websocket, user, data)
+                if not handled:
+                    await websocket.send_json(
+                        {"type": "error", "message": "Unsupported signaling event type."}
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            manager.disconnect_user_socket(user_id, websocket)
+            await cleanup_call_if_device_offline(user_id, device_id)
+
     @app.websocket("/ws/{room_id}")
     async def websocket_room_endpoint(
         websocket: WebSocket,
@@ -3560,6 +4563,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
+        cancel_pending_device_disconnect(str(user["id"]), int(user.get("device_id", 1)))
         await manager.connect(
             room_id,
             websocket,
@@ -3922,6 +4926,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         message_id=saved["id"],
                     )
                 else:
+                    if await handle_call_signal_event(
+                        websocket, user, data, default_room_id=room_id
+                    ):
+                        continue
                     await websocket.send_json(
                         {"type": "error", "message": "Unsupported event type."}
                     )
@@ -3930,6 +4938,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
             pass
         finally:
             manager.disconnect(room_id, websocket)
+            await cleanup_call_if_device_offline(
+                str(user["id"]), int(user.get("device_id", 1))
+            )
             fresh_user = db.get_user_by_id(user["id"]) or user
             await manager.broadcast_to_room(
                 room_id,

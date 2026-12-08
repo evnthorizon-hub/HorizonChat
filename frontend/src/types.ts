@@ -238,4 +238,124 @@ export type WsIncomingEvent =
   | {
       type: 'error';
       message: string;
+    }
+  | CallSignalingEvent;
+
+export interface CallParticipantInfo {
+  id: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface CallSessionInfo {
+  call_id: string;
+  room_id: string;
+  state: 'ringing' | 'active' | 'ended';
+  caller: CallParticipantInfo;
+  callee: CallParticipantInfo;
+  screen_sharing_user_id?: string | null;
+  created_at?: string;
+  answered_at?: string | null;
+}
+
+export type CallSignalingEvent =
+  | {
+      type: 'call_ringing';
+      call: CallSessionInfo;
+    }
+  | {
+      type: 'call_incoming';
+      call: CallSessionInfo;
+    }
+  | {
+      type: 'call_accepted';
+      call_id: string;
+      room_id: string;
+      call?: CallSessionInfo;
+    }
+  | {
+      type: 'call_answered_elsewhere';
+      call_id: string;
+      room_id: string;
+    }
+  | {
+      type: 'call_busy';
+      room_id: string;
+      reason: 'caller_busy' | 'callee_busy';
+    }
+  | {
+      type: 'call_offer';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      sdp: { type: 'offer'; sdp: string };
+      screen_share?: boolean;
+      renegotiate?: boolean;
+    }
+  | {
+      type: 'call_answer';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      sdp: { type: 'answer'; sdp: string };
+      screen_share?: boolean;
+      renegotiate?: boolean;
+    }
+  | {
+      type: 'call_ice';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      candidate: RTCIceCandidateInit;
+    }
+  | {
+      type: 'call_screen_state';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      owner_user_id?: string | null;
+      sharing: boolean;
+    }
+  | {
+      type: 'call_screen_state_rejected';
+      call_id: string;
+      room_id: string;
+      action: 'start' | 'stop';
+      reason: 'already_active' | 'not_owner';
+      owner_user_id?: string | null;
+      message?: string;
+    }
+  | {
+      type: 'call_ended';
+      call_id: string;
+      room_id?: string;
+      reason: string;
+      ended_by?: string;
     };
+
+export type CallUiStatus =
+  | 'idle'
+  | 'outgoing_ringing'
+  | 'incoming_ringing'
+  | 'connecting'
+  | 'active'
+  | 'reconnecting';
+
+export interface ActiveCallUiState {
+  status: CallUiStatus;
+  callId: string | null;
+  roomId: string | null;
+  direction: 'outgoing' | 'incoming' | null;
+  peer: CallParticipantInfo | null;
+  muted: boolean;
+  speakerOn: boolean;
+  audioRoute: 'earpiece' | 'speaker' | 'headset';
+  localScreenSharing: boolean;
+  remoteScreenSharing: boolean;
+  screenShareOwnerId: string | null;
+  durationSeconds: number;
+  minimized: boolean;
+  error: string | null;
+  notice: string | null;
+  turnConfigured: boolean;
+}

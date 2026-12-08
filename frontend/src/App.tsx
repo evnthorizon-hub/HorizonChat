@@ -19,6 +19,7 @@ import {
   MessageSquarePlus,
   Mic,
   Pause,
+  Phone,
   Play,
   Plus,
   QrCode,
@@ -39,6 +40,7 @@ import {
   API_BASE_URL,
   approveDeviceLink,
   buildRoomWebSocketUrl,
+  buildUserWebSocketUrl,
   claimPeerPreKeyBundle,
   clearStoredAccessKey,
   clearStoredToken,
@@ -46,6 +48,7 @@ import {
   createRoom,
   deleteConversation,
   deleteRoomMessage,
+  fetchActiveCall,
   fetchDeviceLinkRequest,
   fetchPreKeyStatus,
   fetchRoomMessages,
@@ -84,6 +87,11 @@ import {
   WebPushSubscriptionPayload,
 } from './api';
 import { AvatarBadge } from './avatars';
+import { CallOverlay } from './components/CallOverlay';
+import {
+  createInitialCallState,
+  HorizonWebRtcCallController,
+} from './callManager';
 import { HorizonLogoMark, HorizonStartupSplash } from './components/HorizonBrand';
 import {
   CachedDecryptedMessageV2,
@@ -156,6 +164,8 @@ import {
   parseRoomIdFromLocation,
 } from './navigation';
 import {
+  ActiveCallUiState,
+  CallSignalingEvent,
   ChatMessage,
   DecryptedVoiceData,
   Room,
@@ -552,6 +562,19 @@ export const App: React.FC = () => {
     useState<ChatMessage | null>(null);
   const [pendingDeleteRoom, setPendingDeleteRoom] = useState<Room | null>(null);
   const [deletingInProgress, setDeletingInProgress] = useState(false);
+
+  // One-to-one WebRTC voice calling + in-call screen sharing state
+  const [callState, setCallState] = useState<ActiveCallUiState>(() =>
+    createInitialCallState()
+  );
+  const [remoteCallAudioStream, setRemoteCallAudioStream] =
+    useState<MediaStream | null>(null);
+  const [remoteCallScreenStream, setRemoteCallScreenStream] =
+    useState<MediaStream | null>(null);
+  const callControllerRef = useRef<HorizonWebRtcCallController | null>(null);
+  const userWsRef = useRef<WebSocket | null>(null);
+  const callStateRef = useRef<ActiveCallUiState>(callState);
+  callStateRef.current = callState;
   const [copiedOwnFp, setCopiedOwnFp] = useState(false);
   const [copiedPeerFp, setCopiedPeerFp] = useState(false);
   const [copiedDetailsCode, setCopiedDetailsCode] = useState(false);
@@ -1219,6 +1242,16 @@ export const App: React.FC = () => {
   // Android (Capacitor) Hardware/System Back Button Handler (single listener, zero leaks)
   const androidBackHandlerRef = useRef<() => void>(() => {});
   androidBackHandlerRef.current = () => {
+    // 0. If full voice-call overlay is open, minimize to top bar rather than dropping call
+    const currentCall = callStateRef.current;
+    if (
+      currentCall.status !== 'idle' &&
+      currentCall.status !== 'incoming_ringing' &&
+      !currentCall.minimized
+    ) {
+      callControllerRef.current?.setMinimized(true);
+      return;
+    }
     // 1. Close topmost destructive confirmation dialog first
     if (pendingDeleteEveryoneMsg) {
       closeNavModal('delete_everyone');
@@ -1810,6 +1843,211 @@ export const App: React.FC = () => {
     applyLocalMessageDeletion,
     applyLocalConversationDeletion,
   ]);
+
+  // Initialize WebRTC 1-to-1 voice call & screen-sharing controller
+  useEffect(() => {
+    const controller = new HorizonWebRtcCallController({
+      getSelfUserId: () => userIdRef.current,
+      sendSignal: (payload) => {
+        const userSocket = userWsRef.current;
+        if (userSocket && userSocket.readyState === WebSocket.OPEN) {
+          userSocket.send(JSON.stringify(payload));
+          return true;
+        }
+        const roomSocket = wsRef.current;
+        if (roomSocket && roomSocket.readyState === WebSocket.OPEN) {
+          roomSocket.send(JSON.stringify(payload));
+          return true;
+        }
+        return false;
+      },
+      onStateChange: (nextState) => {
+        setCallState(nextState);
+        if (nextState.error) {
+          setActionError(nextState.error);
+        }
+      },
+      onRemoteAudioStream: (stream) => {
+        setRemoteCallAudioStream(stream);
+      },
+      onRemoteScreenStream: (stream) => {
+        setRemoteCallScreenStream(stream);
+      },
+      onFeedback: (msg) => {
+        showFeedback(msg);
+      },
+    });
+    callControllerRef.current = controller;
+
+    const onOnline = () => controller.handleNetworkOnline();
+    const onOffline = () => controller.handleNetworkOffline();
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      void controller.cleanupCall();
+      if (callControllerRef.current === controller) {
+        callControllerRef.current = null;
+      }
+    };
+  }, [showFeedback]);
+
+  // Persistent authenticated /ws/user signaling connection for incoming calls across all screens
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let attempts = 0;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const syncPendingCall = () => {
+      fetchActiveCall()
+        .then((res) => {
+          if (!cancelled) {
+            callControllerRef.current?.reconcileServerActiveCall(res?.call ?? null);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const connectUserSignaling = () => {
+      if (cancelled) return;
+      const protocols = getWebSocketProtocols();
+      if (protocols.length < 2) return;
+      const wsUrl = buildUserWebSocketUrl();
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl, protocols);
+      } catch {
+        return;
+      }
+      userWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (cancelled) {
+          ws.close();
+          return;
+        }
+        attempts = 0;
+        clearTimers();
+        heartbeatTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              // ignore
+            }
+          }
+        }, 25_000);
+        // Flush any queued ICE restart / SDP offer and reconcile any in-progress call with server
+        const callCtrl = callControllerRef.current;
+        if (callCtrl) {
+          callCtrl.handleSignalingConnected();
+          if (callCtrl.getState().status !== 'idle') {
+            syncPendingCall();
+          }
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const data = JSON.parse(event.data) as WsIncomingEvent;
+          if (
+            data.type === 'call_ringing' ||
+            data.type === 'call_incoming' ||
+            data.type === 'call_accepted' ||
+            data.type === 'call_answered_elsewhere' ||
+            data.type === 'call_busy' ||
+            data.type === 'call_offer' ||
+            data.type === 'call_answer' ||
+            data.type === 'call_ice' ||
+            data.type === 'call_screen_state' ||
+            data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_ended'
+          ) {
+            void callControllerRef.current?.handleSignalingEvent(
+              data as CallSignalingEvent
+            );
+          } else if (data.type === 'error' && data.message) {
+            setActionError(data.message);
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (userWsRef.current === ws) {
+          userWsRef.current = null;
+        }
+        clearTimers();
+        if (cancelled || ev.code === 1008) return;
+        const delayMs = Math.min(1500 * Math.pow(1.8, attempts), 15_000);
+        attempts += 1;
+        reconnectTimer = window.setTimeout(() => {
+          if (!cancelled) connectUserSignaling();
+        }, delayMs);
+      };
+    };
+
+    connectUserSignaling();
+
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        syncPendingCall();
+        if (!userWsRef.current || userWsRef.current.readyState === WebSocket.CLOSED) {
+          connectUserSignaling();
+        }
+      }
+    };
+    const onOnline = () => {
+      attempts = 0;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (
+        !userWsRef.current ||
+        userWsRef.current.readyState === WebSocket.CLOSED ||
+        userWsRef.current.readyState === WebSocket.CLOSING
+      ) {
+        connectUserSignaling();
+      } else if (userWsRef.current.readyState === WebSocket.OPEN) {
+        callControllerRef.current?.handleSignalingConnected();
+        syncPendingCall();
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      cancelled = true;
+      clearTimers();
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('online', onOnline);
+      if (userWsRef.current) {
+        userWsRef.current.onclose = null;
+        userWsRef.current.close();
+        userWsRef.current = null;
+      }
+    };
+  }, [user?.id]);
 
   // Register Android FCM push notifications on native Capacitor Android runtime
   useEffect(() => {
@@ -3735,9 +3973,26 @@ export const App: React.FC = () => {
             );
           } else if (data.type === 'conversation_deleted') {
             applyLocalConversationDeletion(data.room_id);
+          } else if (
+            data.type === 'call_ringing' ||
+            data.type === 'call_incoming' ||
+            data.type === 'call_accepted' ||
+            data.type === 'call_answered_elsewhere' ||
+            data.type === 'call_busy' ||
+            data.type === 'call_offer' ||
+            data.type === 'call_answer' ||
+            data.type === 'call_ice' ||
+            data.type === 'call_screen_state' ||
+            data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_ended'
+          ) {
+            void callControllerRef.current?.handleSignalingEvent(
+              data as CallSignalingEvent
+            );
           } else if (data.type === 'prekeys_low') {
             checkAndReplenishPreKeys(data.remaining_opks);
           } else if (data.type === 'session_revoked') {
+            void callControllerRef.current?.cleanupCall();
             unregisterPushToken().catch(() => {});
             unregisterWebPushSubscription().catch(() => {});
             clearStoredToken();
@@ -5668,7 +5923,30 @@ export const App: React.FC = () => {
                 </button>
               </div>
 
-              <div className="relative flex shrink-0 items-center">
+              <div className="relative flex shrink-0 items-center gap-1.5">
+                {activeRoom.peer && (
+                  <button
+                    type="button"
+                    data-testid="start-voice-call-btn"
+                    disabled={callState.status !== 'idle'}
+                    aria-label={`Start voice call with ${activeRoom.peer.display_name}`}
+                    title="Voice call"
+                    onClick={() => {
+                      if (!activeRoom.peer) return;
+                      void callControllerRef.current?.startOutgoingCall(
+                        activeRoom.id,
+                        {
+                          id: activeRoom.peer.id,
+                          display_name: activeRoom.peer.display_name,
+                          avatar: activeRoom.peer.avatar,
+                        }
+                      );
+                    }}
+                    className="header-icon-btn inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-300 transition hover:bg-violet-500/20 hover:text-violet-200 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Phone className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="open-header-menu-btn"
@@ -7598,6 +7876,40 @@ export const App: React.FC = () => {
           </div>
         </div>
       </dialog>
+      {/* One-to-One Encrypted Voice Call & In-Call Screen Sharing Overlay */}
+      <CallOverlay
+        callState={callState}
+        remoteAudioStream={remoteCallAudioStream}
+        remoteScreenStream={remoteCallScreenStream}
+        onAccept={() => {
+          void callControllerRef.current?.acceptIncomingCall();
+        }}
+        onReject={() => {
+          void callControllerRef.current?.rejectIncomingCall();
+        }}
+        onCancel={() => {
+          void callControllerRef.current?.cancelOutgoingCall();
+        }}
+        onEnd={() => {
+          void callControllerRef.current?.endCall('hangup');
+        }}
+        onToggleMute={() => {
+          callControllerRef.current?.toggleMute();
+        }}
+        onToggleSpeaker={() => {
+          void callControllerRef.current?.toggleSpeaker();
+        }}
+        onToggleScreenShare={() => {
+          if (callState.localScreenSharing) {
+            void callControllerRef.current?.stopScreenShare();
+          } else {
+            void callControllerRef.current?.startScreenShare();
+          }
+        }}
+        onToggleMinimize={(minimized) => {
+          callControllerRef.current?.setMinimized(minimized);
+        }}
+      />
     </div>
   );
 };
