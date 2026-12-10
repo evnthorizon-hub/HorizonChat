@@ -1,11 +1,14 @@
 import { fetchCallIceServers } from './api';
 import {
   addNativeAudioFocusListener,
+  addNativeAudioRouteListener,
+  isNativeAndroidCallPlatform,
   ScreenCaptureSession,
   setNativeAudioRoute,
   startNativeCallAudio,
   startScreenCaptureSession,
   stopNativeCallAudio,
+  syncNativeAudioRoute,
 } from './nativeCallBridge';
 import {
   ActiveCallUiState,
@@ -27,11 +30,10 @@ const DEFAULT_FALLBACK_ICE_SERVERS: RTCIceServer[] = [
 
 const RECONNECT_GRACE_MS = 18_000;
 const RING_TIMEOUT_MS = 46_000;
-const AUDIO_MAX_BITRATE_BPS = 48_000;
-const AUDIO_WITH_SCREEN_MAX_BITRATE_BPS = 96_000;
-const SCREEN_VIDEO_MAX_BITRATE_BPS = 1_200_000;
+const AUDIO_MAX_BITRATE_BPS = 64_000;
+const AUDIO_WITH_SCREEN_MAX_BITRATE_BPS = 128_000;
+const SCREEN_VIDEO_MAX_BITRATE_BPS = 3_000_000;
 const SCREEN_VIDEO_MAX_FRAMERATE = 30;
-const AUDIO_JITTER_BUFFER_TARGET_MS = 40;
 
 /**
  * Optimize Opus SDP parameters for low-latency, loss-resilient audio under
@@ -70,10 +72,12 @@ export function tuneSdpForVoicePriority(
   const desiredParams: Record<string, string> = {
     minptime: '10',
     useinbandfec: '1',
+    usedtx: '0',
     stereo: includeScreenAudio ? '1' : '0',
     'sprop-stereo': includeScreenAudio ? '1' : '0',
-    maxaveragebitrate: includeScreenAudio ? '96000' : '40000',
+    maxaveragebitrate: includeScreenAudio ? '128000' : '64000',
     maxplaybackrate: '48000',
+    'sprop-maxcapturerate': '48000',
   };
 
   let fmtpIndex = -1;
@@ -123,7 +127,55 @@ export function tuneSdpForVoicePriority(
   return lines.join(lineSep);
 }
 
+/**
+ * Parse the effective direction attribute of the `m=video` media section in an SDP
+ * (per RFC 4566 §6, omitted direction defaults to `sendrecv`, port 0 means `inactive`).
+ */
+export function getSdpVideoDirection(
+  sdp: string | undefined
+): 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive' | null {
+  if (!sdp) return null;
+  const lines = sdp.split(/\r?\n/).map((l) => l.trim());
+  let sessionDir: 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive' | null = null;
+  let inMedia = false;
+  let inVideo = false;
+  let videoPort = -1;
+  let videoDir: 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive' | null = null;
+
+  for (const ln of lines) {
+    if (ln.startsWith('m=')) {
+      inMedia = true;
+      if (ln.startsWith('m=video ')) {
+        inVideo = true;
+        const parts = ln.split(/\s+/);
+        videoPort = Number(parts[1] ?? -1);
+      } else {
+        if (inVideo) break;
+        inVideo = false;
+      }
+      continue;
+    }
+    if (
+      ln === 'a=sendrecv' ||
+      ln === 'a=sendonly' ||
+      ln === 'a=recvonly' ||
+      ln === 'a=inactive'
+    ) {
+      const dir = ln.slice(2) as 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
+      if (!inMedia) {
+        sessionDir = dir;
+      } else if (inVideo) {
+        videoDir = dir;
+      }
+    }
+  }
+  if (!inVideo) return null;
+  if (videoPort === 0) return 'inactive';
+  return videoDir || sessionDir || 'sendrecv';
+}
+
 export function createInitialCallState(): ActiveCallUiState {
+  const defaultSpeaker = isNativeAndroidCallPlatform();
   return {
     status: 'idle',
     callId: null,
@@ -131,11 +183,12 @@ export function createInitialCallState(): ActiveCallUiState {
     direction: null,
     peer: null,
     muted: false,
-    speakerOn: false,
-    audioRoute: 'earpiece',
+    speakerOn: defaultSpeaker,
+    audioRoute: defaultSpeaker ? 'speaker' : 'earpiece',
     localScreenSharing: false,
     localScreenAudioAvailable: false,
     localScreenAudioMuted: false,
+    localScreenAudioStatus: 'unavailable',
     remoteScreenSharing: false,
     screenShareOwnerId: null,
     remoteScreenPaused: false,
@@ -252,6 +305,7 @@ export class HorizonWebRtcCallController {
     iceRestart?: boolean;
   } | null = null;
   private audioFocusHandle: PluginListenerHandle | null = null;
+  private audioRouteHandle: PluginListenerHandle | null = null;
   private tonePlayer = new SubtleCallTonePlayer();
 
   constructor(hooks: CallControllerHooks) {
@@ -280,26 +334,38 @@ export class HorizonWebRtcCallController {
       );
     }
     // Strictly audio-only: NEVER request video / camera!
-    // Preserve echoCancellation (vital when shared-screen video plays through device speaker),
-    // noiseSuppression, and autoGainControl while preferring Opus-native 48 kHz mono to reduce latency.
-    let stream: MediaStream;
-    try {
-      stream = await mediaDevices.getUserMedia({
-        audio: {
+    // On native Android WebView (MODE_IN_COMMUNICATION), the Android VOICE_COMMUNICATION HAL
+    // already performs hardware echo cancellation, noise suppression, and mic gain control.
+    // Running redundant software NS/AGC on top causes muffled, clipped telephone-like audio.
+    // Keep echoCancellation: true on all platforms to prevent loudspeaker feedback.
+    const isAndroidNative = isNativeAndroidCallPlatform();
+    const preferredAudioConstraints: MediaTrackConstraints = isAndroidNative
+      ? {
+          echoCancellation: true,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+          sampleRate: 48000,
+        }
+      : {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
           sampleRate: 48000,
-        },
+        };
+    let stream: MediaStream;
+    try {
+      stream = await mediaDevices.getUserMedia({
+        audio: preferredAudioConstraints,
         video: false,
       });
     } catch {
       stream = await mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          noiseSuppression: !isAndroidNative,
+          autoGainControl: !isAndroidNative,
         },
         video: false,
       });
@@ -387,21 +453,38 @@ export class HorizonWebRtcCallController {
       this.localAudioTrack.enabled = true;
 
       const dest = audioCtx.createMediaStreamDestination();
+      let mixOutput: AudioNode = dest;
+      if (typeof audioCtx.createDynamicsCompressor === 'function') {
+        try {
+          // Soft limiter prevents digital clipping when microphone and shared video audio peak together
+          const limiter = audioCtx.createDynamicsCompressor();
+          limiter.threshold.value = -3;
+          limiter.knee.value = 6;
+          limiter.ratio.value = 8;
+          limiter.attack.value = 0.003;
+          limiter.release.value = 0.15;
+          limiter.connect(dest);
+          mixOutput = limiter;
+        } catch {
+          mixOutput = dest;
+        }
+      }
+
       const micSource = audioCtx.createMediaStreamSource(
         new MediaStream([this.localAudioTrack])
       );
       const micGain = audioCtx.createGain();
       micGain.gain.value = this.state.muted ? 0 : 1;
       micSource.connect(micGain);
-      micGain.connect(dest);
+      micGain.connect(mixOutput);
 
       const sysSource = audioCtx.createMediaStreamSource(
         new MediaStream([screenAudioTrack])
       );
       const sysGain = audioCtx.createGain();
-      sysGain.gain.value = 0.9;
+      sysGain.gain.value = 0.85;
       sysSource.connect(sysGain);
-      sysGain.connect(dest);
+      sysGain.connect(mixOutput);
 
       // Never connect dest or sysSource to audioCtx.destination — prevents local echo/duplicate audio.
       const mixedTrack = dest.stream.getAudioTracks()[0] ?? null;
@@ -525,13 +608,13 @@ export class HorizonWebRtcCallController {
       const enc = params.encodings[0] as RTCRtpEncodingParameters & {
         networkPriority?: string;
       };
-      // Prioritize real-time voice audio ahead of screen-share video under load
-      enc.priority = 'low';
-      enc.networkPriority = 'low';
+      // Keep voice audio at 'high' priority while giving screen video 'medium' priority
+      // and 'balanced' degradation so WebRTC does not crush resolution down to ~240p.
+      enc.priority = 'medium';
+      enc.networkPriority = 'medium';
       enc.maxBitrate = SCREEN_VIDEO_MAX_BITRATE_BPS;
       enc.maxFramerate = SCREEN_VIDEO_MAX_FRAMERATE;
-      // Scale resolution slightly rather than dropping to 8-10 FPS during video playback
-      params.degradationPreference = 'maintain-framerate';
+      params.degradationPreference = 'balanced';
       await sender.setParameters(params);
     } catch {
       // Fallback safely if browser rejects optional encoding keys
@@ -650,36 +733,19 @@ export class HorizonWebRtcCallController {
             ev.streams && ev.streams[0]
               ? ev.streams[0]
               : new MediaStream([track]);
-          // Keep voice audio jitter buffer tight so playout latency doesn't grow during screen-share bursts
-          const receiver = (
-            ev as RTCTrackEvent & {
-              receiver?: RTCRtpReceiver;
-            }
-          ).receiver as
-            | (RTCRtpReceiver & {
-                jitterBufferTarget?: number | null;
-                playoutDelayHint?: number;
-              })
-            | undefined;
-          if (receiver) {
-            try {
-              const recvRecord = receiver as unknown as Record<string, unknown>;
-              if ('jitterBufferTarget' in recvRecord) {
-                recvRecord.jitterBufferTarget = AUDIO_JITTER_BUFFER_TARGET_MS;
-              } else if ('playoutDelayHint' in recvRecord) {
-                recvRecord.playoutDelayHint = AUDIO_JITTER_BUFFER_TARGET_MS / 1000;
-              }
-            } catch {
-              // ignore unsupported receiver hints
-            }
-          }
+          // Let WebRTC's adaptive NetEQ manage playout jitter instead of clamping to 40 ms,
+          // preventing robotic time-stretching artifacts on mobile Wi-Fi/LTE networks.
           this.remoteAudioStream = stream;
           this.hooks.onRemoteAudioStream(stream);
+          void this.resyncNativeAudioRoute();
         } else if (track.kind === 'video') {
           const stream =
             ev.streams && ev.streams[0]
               ? ev.streams[0]
               : new MediaStream([track]);
+          if (this.state.remoteScreenPaused) {
+            track.enabled = false;
+          }
           this.remoteVideoTrack = track;
           this.remoteVideoStreamCache = stream;
           this.remoteScreenStream = stream;
@@ -698,6 +764,10 @@ export class HorizonWebRtcCallController {
           };
           const restoreRemoteVideo = () => {
             if (this.pc === pc && track.readyState === 'live') {
+              if (this.state.remoteScreenPaused) {
+                track.enabled = false;
+                return;
+              }
               this.remoteVideoTrack = track;
               this.remoteVideoStreamCache = stream;
               this.remoteScreenStream = stream;
@@ -726,6 +796,7 @@ export class HorizonWebRtcCallController {
           if (!wasActive) {
             this.startDurationTimer();
           }
+          void this.resyncNativeAudioRoute();
         } else if (iceState === 'disconnected' || iceState === 'failed') {
           if (
             this.state.status === 'active' ||
@@ -760,6 +831,7 @@ export class HorizonWebRtcCallController {
             });
             this.startDurationTimer();
           }
+          void this.resyncNativeAudioRoute();
         } else if (connState === 'failed') {
           this.emitState({
             status: 'reconnecting',
@@ -1026,19 +1098,42 @@ export class HorizonWebRtcCallController {
   }
 
   private async registerNativeAudioFocus() {
-    if (this.audioFocusHandle) return;
-    this.audioFocusHandle = await addNativeAudioFocusListener((ev) => {
-      if (this.state.status !== 'active' && this.state.status !== 'reconnecting') {
-        return;
-      }
-      if (ev.interrupted) {
+    if (!this.audioFocusHandle) {
+      this.audioFocusHandle = await addNativeAudioFocusListener((ev) => {
+        if (this.state.status !== 'active' && this.state.status !== 'reconnecting') {
+          return;
+        }
+        if (ev.interrupted) {
+          this.emitState({
+            notice: 'Audio focus interrupted by another app.',
+          });
+        } else if (this.state.notice === 'Audio focus interrupted by another app.') {
+          this.emitState({ notice: null });
+          void this.resyncNativeAudioRoute();
+        }
+      });
+    }
+    if (!this.audioRouteHandle) {
+      this.audioRouteHandle = await addNativeAudioRouteListener((ev) => {
+        if (this.state.status === 'idle') return;
         this.emitState({
-          notice: 'Audio focus interrupted by another app.',
+          speakerOn: ev.speaker,
+          audioRoute: ev.route,
         });
-      } else if (this.state.notice === 'Audio focus interrupted by another app.') {
-        this.emitState({ notice: null });
-      }
-    });
+      });
+    }
+  }
+
+  public async resyncNativeAudioRoute(): Promise<void> {
+    if (this.state.status === 'idle') return;
+    const gen = this.callGeneration;
+    const res = await syncNativeAudioRoute();
+    if (res && gen === this.callGeneration) {
+      this.emitState({
+        speakerOn: res.speaker,
+        audioRoute: res.route,
+      });
+    }
   }
 
   public async startOutgoingCall(
@@ -1053,6 +1148,7 @@ export class HorizonWebRtcCallController {
     this.pendingCancelRoomId = null;
     this.callGeneration += 1;
     const gen = this.callGeneration;
+    const defaultSpeaker = isNativeAndroidCallPlatform();
     this.emitState({
       status: 'outgoing_ringing',
       callId: null,
@@ -1060,9 +1156,12 @@ export class HorizonWebRtcCallController {
       direction: 'outgoing',
       peer,
       muted: false,
-      speakerOn: false,
-      audioRoute: 'earpiece',
+      speakerOn: defaultSpeaker,
+      audioRoute: defaultSpeaker ? 'speaker' : 'earpiece',
       localScreenSharing: false,
+      localScreenAudioAvailable: false,
+      localScreenAudioMuted: false,
+      localScreenAudioStatus: 'unavailable',
       remoteScreenSharing: false,
       screenShareOwnerId: null,
       durationSeconds: 0,
@@ -1072,6 +1171,19 @@ export class HorizonWebRtcCallController {
     });
 
     try {
+      if (defaultSpeaker) {
+        // Configure Android MODE_IN_COMMUNICATION & loudspeaker/headset routing BEFORE
+        // opening WebView getUserMedia so AudioFlinger aligns hardware AEC and 48 kHz routing cleanly.
+        const routeRes = await startNativeCallAudio(true);
+        if (gen !== this.callGeneration) {
+          await stopNativeCallAudio();
+          return;
+        }
+        this.emitState({
+          speakerOn: routeRes.speaker,
+          audioRoute: routeRes.route,
+        });
+      }
       const micStream = await this.acquireMicrophoneOnly();
       if (gen !== this.callGeneration) {
         micStream.getTracks().forEach((t) => t.stop());
@@ -1079,17 +1191,14 @@ export class HorizonWebRtcCallController {
       }
       this.localAudioStream = micStream;
       this.localAudioTrack = micStream.getAudioTracks()[0] || null;
-      const routeRes = await startNativeCallAudio(false);
-      if (gen !== this.callGeneration) {
-        await stopNativeCallAudio();
-        return;
-      }
       await this.registerNativeAudioFocus();
       if (gen !== this.callGeneration) return;
-      this.emitState({
-        speakerOn: routeRes.speaker,
-        audioRoute: routeRes.route,
-      });
+      if (defaultSpeaker) {
+        // Re-sync after getUserMedia so first-time RECORD_AUDIO grant immediately starts
+        // the microphone foreground service and confirms WebView did not reset the route.
+        await this.resyncNativeAudioRoute();
+        if (gen !== this.callGeneration) return;
+      }
     } catch (err) {
       if (gen !== this.callGeneration) return;
       const msg =
@@ -1128,6 +1237,18 @@ export class HorizonWebRtcCallController {
     this.emitState({ status: 'connecting', error: null, notice: null });
 
     try {
+      const defaultSpeaker = isNativeAndroidCallPlatform();
+      if (defaultSpeaker) {
+        const routeRes = await startNativeCallAudio(true);
+        if (gen !== this.callGeneration) {
+          await stopNativeCallAudio();
+          return;
+        }
+        this.emitState({
+          speakerOn: routeRes.speaker,
+          audioRoute: routeRes.route,
+        });
+      }
       const micStream = await this.acquireMicrophoneOnly();
       if (gen !== this.callGeneration) {
         micStream.getTracks().forEach((t) => t.stop());
@@ -1135,17 +1256,12 @@ export class HorizonWebRtcCallController {
       }
       this.localAudioStream = micStream;
       this.localAudioTrack = micStream.getAudioTracks()[0] || null;
-      const routeRes = await startNativeCallAudio(false);
-      if (gen !== this.callGeneration) {
-        await stopNativeCallAudio();
-        return;
-      }
       await this.registerNativeAudioFocus();
       if (gen !== this.callGeneration) return;
-      this.emitState({
-        speakerOn: routeRes.speaker,
-        audioRoute: routeRes.route,
-      });
+      if (defaultSpeaker) {
+        await this.resyncNativeAudioRoute();
+        if (gen !== this.callGeneration) return;
+      }
       await this.ensurePeerConnection(gen);
       if (gen !== this.callGeneration) return;
     } catch (err) {
@@ -1248,7 +1364,7 @@ export class HorizonWebRtcCallController {
     }
     const nextMuted = !this.state.localScreenAudioMuted;
     if (this.screenAudioSysGain) {
-      this.screenAudioSysGain.gain.value = nextMuted ? 0 : 0.9;
+      this.screenAudioSysGain.gain.value = nextMuted ? 0 : 0.85;
     }
     if (this.screenAudioSourceTrack) {
       this.screenAudioSourceTrack.enabled = !nextMuted;
@@ -1337,10 +1453,54 @@ export class HorizonWebRtcCallController {
     this.inFlightScreenShare = true;
     this.emitState({ error: null, notice: null });
 
+    const earlyAudioStatus: {
+      value:
+        | {
+            status: 'capturing' | 'blocked_by_app' | 'silent' | 'unavailable';
+            reason?: string;
+          }
+        | null;
+    } = { value: null };
     try {
       const captureRes = await startScreenCaptureSession({
         onStoppedExternally: () => {
           void this.stopScreenShare('Screen sharing stopped.');
+        },
+        onScreenAudioStatus: (ev) => {
+          if (gen !== this.callGeneration) {
+            return;
+          }
+          if (!this.state.localScreenSharing) {
+            earlyAudioStatus.value = ev;
+            return;
+          }
+          if (ev.status === 'blocked_by_app') {
+            this.emitState({
+              localScreenAudioStatus: 'blocked_by_app',
+              notice:
+                ev.reason ||
+                'The playing app blocks Android internal audio capture. Microphone remains live.',
+            });
+          } else if (ev.status === 'capturing') {
+            const clearingBlocked =
+              this.state.localScreenAudioStatus === 'blocked_by_app';
+            this.emitState({
+              localScreenAudioStatus: 'capturing',
+              ...(clearingBlocked ? { notice: null } : {}),
+            });
+          } else if (ev.status === 'silent') {
+            const clearingBlocked =
+              this.state.localScreenAudioStatus === 'blocked_by_app';
+            this.emitState({
+              localScreenAudioStatus: 'silent',
+              ...(clearingBlocked ? { notice: null } : {}),
+            });
+          } else if (ev.status === 'unavailable') {
+            this.emitState({
+              localScreenAudioAvailable: false,
+              localScreenAudioStatus: 'unavailable',
+            });
+          }
         },
       });
 
@@ -1461,12 +1621,24 @@ export class HorizonWebRtcCallController {
         }
         sentStartSignal = true;
 
+        const earlyEv = earlyAudioStatus.value;
+        const resolvedInitialStatus = !screenAudioAttached
+          ? 'unavailable'
+          : earlyEv?.status ||
+            captureRes.session.initialAudioState ||
+            'capturing';
         this.emitState({
           localScreenSharing: true,
-          localScreenAudioAvailable: screenAudioAttached,
+          localScreenAudioAvailable:
+            screenAudioAttached && resolvedInitialStatus !== 'unavailable',
           localScreenAudioMuted: false,
+          localScreenAudioStatus: resolvedInitialStatus,
           screenShareOwnerId: selfId,
-          notice: null,
+          notice:
+            resolvedInitialStatus === 'blocked_by_app'
+              ? earlyEv?.reason ||
+                'The playing app blocks Android internal audio capture. Microphone remains live.'
+              : null,
         });
         await this.createAndSendOffer({
           screenShare: true,
@@ -1552,6 +1724,7 @@ export class HorizonWebRtcCallController {
       localScreenSharing: false,
       localScreenAudioAvailable: false,
       localScreenAudioMuted: false,
+      localScreenAudioStatus: 'unavailable',
       peerViewingPaused: false,
       ...(this.state.screenShareOwnerId === selfId
         ? { screenShareOwnerId: null }
@@ -1656,6 +1829,7 @@ export class HorizonWebRtcCallController {
 
     this.pendingCancelRoomId = null;
     this.callGeneration += 1;
+    const defaultSpeaker = isNativeAndroidCallPlatform();
     this.emitState({
       status: 'incoming_ringing',
       callId: session.call_id,
@@ -1663,9 +1837,12 @@ export class HorizonWebRtcCallController {
       direction: 'incoming',
       peer: session.caller,
       muted: false,
-      speakerOn: false,
-      audioRoute: 'earpiece',
+      speakerOn: defaultSpeaker,
+      audioRoute: defaultSpeaker ? 'speaker' : 'earpiece',
       localScreenSharing: false,
+      localScreenAudioAvailable: false,
+      localScreenAudioMuted: false,
+      localScreenAudioStatus: 'unavailable',
       remoteScreenSharing: false,
       screenShareOwnerId: null,
       durationSeconds: 0,
@@ -1841,13 +2018,47 @@ export class HorizonWebRtcCallController {
         }
         await pc.setRemoteDescription(ev.sdp);
         await this.flushPendingCandidates();
+
+        // RFC 8829 / Unified Plan fix: if this peer previously shared its screen and stopped,
+        // its reused video transceiver still has local direction = 'inactive'. Setting a remote
+        // offer with m=video a=sendonly does NOT flip an existing 'inactive' transceiver back to
+        // 'recvonly', causing createAnswer() to reply a=inactive (0 video packets sent!).
+        // Explicitly align the existing video transceiver direction before createAnswer().
+        const offerVideoDir = getSdpVideoDirection(ev.sdp?.sdp);
+        const remoteSendingVideo =
+          offerVideoDir === 'sendonly' || offerVideoDir === 'sendrecv';
+        if (typeof pc.getTransceivers === 'function' && offerVideoDir) {
+          for (const transceiver of pc.getTransceivers()) {
+            const isVideoTransceiver =
+              transceiver.receiver?.track?.kind === 'video' ||
+              transceiver.sender?.track?.kind === 'video';
+            if (!isVideoTransceiver) continue;
+            try {
+              if (remoteSendingVideo && !this.state.localScreenSharing) {
+                if (transceiver.direction !== 'recvonly') {
+                  transceiver.direction = 'recvonly';
+                }
+              } else if (
+                offerVideoDir === 'inactive' &&
+                !this.state.localScreenSharing
+              ) {
+                if (transceiver.direction !== 'inactive') {
+                  transceiver.direction = 'inactive';
+                }
+              }
+            } catch {
+              // ignore if runtime disallows mutating transceiver direction
+            }
+          }
+        }
+
         const answer = await pc.createAnswer();
         if (gen !== this.callGeneration || this.pc !== pc) return;
         const tunedAnswer: RTCSessionDescriptionInit = {
           type: answer.type,
           sdp: answer.sdp
             ? tuneSdpForVoicePriority(answer.sdp, {
-                includeScreenAudio: Boolean(ev.screen_share),
+                includeScreenAudio: Boolean(ev.screen_share || remoteSendingVideo),
               })
             : answer.sdp,
         };
@@ -1867,6 +2078,26 @@ export class HorizonWebRtcCallController {
           screen_share: Boolean(ev.screen_share),
           renegotiate: Boolean(ev.renegotiate),
         });
+
+        // When reusing a Unified Plan video transceiver (e.g. Phone shared -> stopped -> Laptop shares),
+        // Chromium may reuse the existing receiver track without firing a new pc.ontrack event.
+        // Ensure a fresh MediaStream wrapping the live receiver track is attached to the UI.
+        if (remoteSendingVideo && !this.state.localScreenSharing) {
+          const liveStream = this.findLiveRemoteVideoStream();
+          if (liveStream) {
+            const track = liveStream.getVideoTracks()[0] ?? null;
+            if (track && this.state.remoteScreenPaused) {
+              track.enabled = false;
+            }
+            const freshStream = track ? new MediaStream([track]) : liveStream;
+            this.remoteVideoTrack = track;
+            this.remoteVideoStreamCache = freshStream;
+            this.remoteScreenStream = freshStream;
+            this.emitState({ remoteScreenSharing: true });
+            this.hooks.onRemoteScreenStream(freshStream);
+          }
+        }
+
         this.flushPendingRenegotiation();
       } catch (err) {
         this.emitState({
@@ -2115,6 +2346,14 @@ export class HorizonWebRtcCallController {
         // ignore
       }
       this.audioFocusHandle = null;
+    }
+    if (this.audioRouteHandle) {
+      try {
+        await this.audioRouteHandle.remove();
+      } catch {
+        // ignore
+      }
+      this.audioRouteHandle = null;
     }
 
     await stopNativeCallAudio();

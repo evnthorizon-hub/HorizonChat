@@ -377,6 +377,7 @@ export interface ActiveCallUiState {
   localScreenSharing: boolean;
   localScreenAudioAvailable: boolean;
   localScreenAudioMuted: boolean;
+  localScreenAudioStatus?: 'capturing' | 'blocked_by_app' | 'silent' | 'unavailable';
   remoteScreenSharing: boolean;
   screenShareOwnerId: string | null;
   remoteScreenPaused: boolean;

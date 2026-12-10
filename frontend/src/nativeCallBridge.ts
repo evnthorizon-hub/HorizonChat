@@ -6,15 +6,28 @@ export interface NativeCallAudioResult {
   route: 'earpiece' | 'speaker' | 'headset';
 }
 
+export type NativeScreenAudioState =
+  | 'capturing'
+  | 'blocked_by_app'
+  | 'silent'
+  | 'unavailable';
+
 export interface NativeScreenShareStartResult {
   started: boolean;
   denied?: boolean;
   reason?: string;
   width?: number;
   height?: number;
+  nativeWidth?: number;
+  nativeHeight?: number;
   fps?: number;
   transport?: 'binary' | 'events';
   streamPath?: string;
+  audioCaptureSupported?: boolean;
+  audioStreamPath?: string;
+  audioSampleRate?: number;
+  audioChannels?: number;
+  audioState?: NativeScreenAudioState;
 }
 
 export interface ScreenCaptureStats {
@@ -41,9 +54,20 @@ export interface NativeAudioFocusEvent {
   interrupted: boolean;
 }
 
+export interface NativeAudioRouteChangedEvent {
+  speaker: boolean;
+  route: 'earpiece' | 'speaker' | 'headset';
+}
+
+export interface NativeScreenAudioStatusEvent {
+  status: NativeScreenAudioState;
+  reason?: string;
+}
+
 export interface HorizonCallPluginInterface {
   startCallAudio(options: { speaker: boolean }): Promise<NativeCallAudioResult>;
   setAudioRoute(options: { speaker: boolean }): Promise<NativeCallAudioResult>;
+  syncAudioRoute(): Promise<NativeCallAudioResult>;
   stopCallAudio(): Promise<{ stopped: boolean }>;
   startScreenShare(options?: {
     maxWidth?: number;
@@ -63,6 +87,14 @@ export interface HorizonCallPluginInterface {
   addListener(
     eventName: 'audioFocusChanged',
     listenerFunc: (event: NativeAudioFocusEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'audioRouteChanged',
+    listenerFunc: (event: NativeAudioRouteChangedEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'screenAudioStatus',
+    listenerFunc: (event: NativeScreenAudioStatusEvent) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -107,6 +139,15 @@ export async function setNativeAudioRoute(
   }
 }
 
+export async function syncNativeAudioRoute(): Promise<NativeCallAudioResult | null> {
+  if (!isNativeAndroidCallPlatform()) return null;
+  try {
+    return await HorizonCallNative.syncAudioRoute();
+  } catch {
+    return null;
+  }
+}
+
 export async function stopNativeCallAudio(): Promise<void> {
   if (!isNativeAndroidCallPlatform()) return;
   try {
@@ -121,6 +162,7 @@ export interface ScreenCaptureSession {
   videoTrack: MediaStreamTrack;
   audioTrack?: MediaStreamTrack | null;
   hasSystemAudio?: boolean;
+  initialAudioState?: NativeScreenAudioState;
   stop: () => Promise<void>;
   getStats?: () => ScreenCaptureStats;
   requestImmediateFrame?: () => void;
@@ -129,19 +171,20 @@ export interface ScreenCaptureSession {
 /**
  * Acquire a screen-only MediaStreamTrack (NEVER camera!).
  * - On Android Capacitor: uses native MediaProjection via HorizonCallPlugin +
- *   offscreen <canvas>.captureStream() to feed a standard WebRTC video track.
- *   (Android AudioPlaybackCapture is restricted by OS/DRM/app opt-outs and conflicts
- *   with MODE_IN_COMMUNICATION AEC, so Android sharing transmits microphone voice + video.)
+ *   offscreen <canvas>.captureStream() at full native HD+ resolution, plus Android 10+
+ *   AudioPlaybackCapture (excluding HorizonChat's own UID to prevent voice echo/loopback)
+ *   streamed into a Web Audio MediaStreamTrack with app capture-policy restriction detection.
  * - On Web/Desktop browsers: uses navigator.mediaDevices.getDisplayMedia({ video, audio })
  *   so tab/system audio can be mixed cleanly into the active WebRTC audio stream when granted.
  */
 export async function startScreenCaptureSession(options: {
   onStoppedExternally?: (reason: string) => void;
+  onScreenAudioStatus?: (ev: NativeScreenAudioStatusEvent) => void;
 }): Promise<{ session: ScreenCaptureSession | null; denied?: boolean; error?: string }> {
   if (isNativeAndroidCallPlatform()) {
     const canvas = document.createElement('canvas');
-    canvas.width = 540;
-    canvas.height = 960;
+    canvas.width = 1080;
+    canvas.height = 1920;
     // Keep canvas inside viewport bounds at tiny near-invisible opacity so Android Chromium
     // WebView never culls its compositor layer or suspends captureStream frame delivery.
     // Avoid `desynchronized: true`, which can yield black captureStream frames on mobile GPUs.
@@ -171,7 +214,13 @@ export async function startScreenCaptureSession(options: {
 
     let frameListener: PluginListenerHandle | null = null;
     let stopListener: PluginListenerHandle | null = null;
+    let audioStatusListener: PluginListenerHandle | null = null;
     let videoTrackRef: (MediaStreamTrack & { requestFrame?: () => void }) | null = null;
+    let playbackAudioCtx: AudioContext | null = null;
+    let playbackAudioTrack: MediaStreamTrack | null = null;
+    const activeAudioSources = new Set<AudioBufferSourceNode>();
+    let audioPullTimer: number | null = null;
+    let audioPullAbort: AbortController | null = null;
     let drawing = false;
     let nativeStopped = false;
     let trackStopped = false;
@@ -200,6 +249,18 @@ export async function startScreenCaptureSession(options: {
         }
         pullAbort = null;
       }
+      if (audioPullTimer !== null) {
+        window.clearTimeout(audioPullTimer);
+        audioPullTimer = null;
+      }
+      if (audioPullAbort) {
+        try {
+          audioPullAbort.abort();
+        } catch {
+          // ignore
+        }
+        audioPullAbort = null;
+      }
     };
 
     const cleanupDomAndListeners = async () => {
@@ -219,6 +280,44 @@ export async function startScreenCaptureSession(options: {
           // ignore
         }
         stopListener = null;
+      }
+      if (audioStatusListener) {
+        try {
+          await audioStatusListener.remove();
+        } catch {
+          // ignore
+        }
+        audioStatusListener = null;
+      }
+      for (const src of activeAudioSources) {
+        try {
+          src.stop();
+        } catch {
+          // ignore
+        }
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      activeAudioSources.clear();
+      if (playbackAudioTrack) {
+        try {
+          playbackAudioTrack.stop();
+        } catch {
+          // ignore
+        }
+        playbackAudioTrack = null;
+      }
+      if (playbackAudioCtx) {
+        const ctxToClose = playbackAudioCtx;
+        playbackAudioCtx = null;
+        try {
+          await ctxToClose.close();
+        } catch {
+          // ignore
+        }
       }
       try {
         canvas.remove();
@@ -276,13 +375,13 @@ export async function startScreenCaptureSession(options: {
         }
       );
 
-      // Target 30 FPS at adaptive 540x960 max resolution to sustain 25-30 FPS
-      // without saturating mobile CPU/GPU or delaying real-time voice audio.
+      // Preserve native phone capture resolution and aspect ratio (up to 1080x2400)
+      // at high JPEG quality (84) so shared text/UI and video remain sharp.
       const startRes = await HorizonCallNative.startScreenShare({
-        maxWidth: 540,
-        maxHeight: 960,
-        fps: 30,
-        quality: 60,
+        maxWidth: 1080,
+        maxHeight: 2400,
+        fps: 24,
+        quality: 84,
       });
 
       // Guard against native screenShareStopped arriving before startScreenShare resolved
@@ -362,12 +461,171 @@ export async function startScreenCaptureSession(options: {
 
       try {
         if ('contentHint' in videoTrack) {
-          // Use 'motion' (never 'detail') so WebRTC maintains 25-30 FPS instead of
-          // dropping framerate to 5-10 FPS during scrolling or video playback.
-          videoTrack.contentHint = 'motion';
+          // Use 'detail' for screen capture so WebRTC preserves crisp resolution
+          // instead of aggressively downscaling to ~240p under encoder/network load.
+          videoTrack.contentHint = 'detail';
         }
       } catch {
         // ignore unsupported contentHint
+      }
+
+      // Attach Android 10+ AudioPlaybackCapture binary PCM stream when supported.
+      // Feeds a live MediaStreamTrack routed ONLY into createMediaStreamDestination()
+      // (never audioCtx.destination) so CallController mixes it cleanly with the mic.
+      let initialAudioState: NativeScreenAudioState =
+        startRes.audioState || (startRes.audioCaptureSupported ? 'silent' : 'unavailable');
+      if (startRes.audioCaptureSupported && startRes.audioStreamPath) {
+        try {
+          audioStatusListener = await HorizonCallNative.addListener(
+            'screenAudioStatus',
+            (ev: NativeScreenAudioStatusEvent) => {
+              if (!nativeStopped && ev?.status) {
+                options.onScreenAudioStatus?.(ev);
+              }
+            }
+          );
+        } catch {
+          audioStatusListener = null;
+        }
+
+        const AudioCtx =
+          typeof window !== 'undefined'
+            ? window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                .webkitAudioContext
+            : undefined;
+        if (AudioCtx) {
+          try {
+            const sampleRate = Math.max(16000, startRes.audioSampleRate || 48000);
+            const channels = Math.max(1, Math.min(2, startRes.audioChannels || 2));
+            const aCtx = new AudioCtx({ sampleRate });
+            if (typeof aCtx.createMediaStreamDestination === 'function') {
+              if (aCtx.state === 'suspended') {
+                await aCtx.resume().catch(() => {});
+              }
+              const dest = aCtx.createMediaStreamDestination();
+              const track = dest.stream.getAudioTracks()[0] ?? null;
+              if (track) {
+                playbackAudioCtx = aCtx;
+                playbackAudioTrack = track;
+                try {
+                  if ('contentHint' in track) {
+                    (track as MediaStreamTrack & { contentHint?: string }).contentHint =
+                      'music';
+                  }
+                } catch {
+                  // ignore
+                }
+
+                const audioPath = startRes.audioStreamPath;
+                let nextPlayTime = 0;
+                let lastHeaderState: NativeScreenAudioState = initialAudioState;
+
+                const pullAudioChunk = async () => {
+                  if (nativeStopped || trackStopped || !playbackAudioCtx) return;
+                  const tickStart = performance.now();
+                  const abortCtrl =
+                    typeof AbortController !== 'undefined'
+                      ? new AbortController()
+                      : null;
+                  audioPullAbort = abortCtrl;
+                  try {
+                    const res = await window.fetch(audioPath, {
+                      cache: 'no-store',
+                      ...(abortCtrl ? { signal: abortCtrl.signal } : {}),
+                    });
+                    if (nativeStopped || trackStopped || !playbackAudioCtx) return;
+                    const hdrState = res.headers.get('X-Audio-State') as
+                      | NativeScreenAudioState
+                      | null;
+                    if (hdrState && hdrState !== lastHeaderState) {
+                      lastHeaderState = hdrState;
+                      options.onScreenAudioStatus?.({
+                        status: hdrState,
+                        reason:
+                          hdrState === 'blocked_by_app'
+                            ? 'The currently playing app blocks Android internal audio capture.'
+                            : undefined,
+                      });
+                    }
+                    if (res.status === 404 || res.status === 410) {
+                      return;
+                    }
+                    if (res.status === 200) {
+                      const hdrSr = Number(res.headers.get('X-Audio-Sample-Rate') || sampleRate);
+                      const hdrCh = Math.max(
+                        1,
+                        Math.min(2, Number(res.headers.get('X-Audio-Channels') || channels))
+                      );
+                      const rawBuf = await res.arrayBuffer();
+                      if (nativeStopped || trackStopped || !playbackAudioCtx) return;
+                      const byteLen = rawBuf.byteLength - (rawBuf.byteLength % (hdrCh * 2));
+                      if (byteLen > 0) {
+                        if (playbackAudioCtx.state === 'suspended') {
+                          void playbackAudioCtx.resume().catch(() => {});
+                        }
+                        const pcm16 = new Int16Array(rawBuf, 0, byteLen / 2);
+                        const frameCount = Math.floor(pcm16.length / hdrCh);
+                        if (frameCount > 0) {
+                          const audioBuffer = playbackAudioCtx.createBuffer(
+                            hdrCh,
+                            frameCount,
+                            Number.isFinite(hdrSr) && hdrSr > 0 ? hdrSr : sampleRate
+                          );
+                          for (let ch = 0; ch < hdrCh; ch += 1) {
+                            const out = audioBuffer.getChannelData(ch);
+                            for (let i = 0; i < frameCount; i += 1) {
+                              out[i] = pcm16[i * hdrCh + ch] / 32768;
+                            }
+                          }
+                          const srcNode = playbackAudioCtx.createBufferSource();
+                          srcNode.buffer = audioBuffer;
+                          srcNode.connect(dest);
+                          activeAudioSources.add(srcNode);
+                          srcNode.onended = () => {
+                            activeAudioSources.delete(srcNode);
+                            try {
+                              srcNode.disconnect();
+                            } catch {
+                              // ignore
+                            }
+                          };
+                          const now = playbackAudioCtx.currentTime;
+                          if (nextPlayTime < now || nextPlayTime > now + 0.35) {
+                            nextPlayTime = now + 0.02;
+                          }
+                          srcNode.start(nextPlayTime);
+                          nextPlayTime += audioBuffer.duration;
+                        }
+                      }
+                    }
+                  } catch {
+                    // Transient abort or fetch hiccup; continue unless stopped
+                  } finally {
+                    if (audioPullAbort === abortCtrl) {
+                      audioPullAbort = null;
+                    }
+                  }
+                  if (nativeStopped || trackStopped || !playbackAudioCtx) return;
+                  const elapsed = performance.now() - tickStart;
+                  const nextDelay = Math.max(8, Math.round(25 - elapsed));
+                  audioPullTimer = window.setTimeout(() => {
+                    audioPullTimer = null;
+                    void pullAudioChunk();
+                  }, nextDelay);
+                };
+
+                void pullAudioChunk();
+              } else {
+                await aCtx.close().catch(() => {});
+              }
+            } else {
+              await aCtx.close().catch(() => {});
+            }
+          } catch {
+            initialAudioState = 'unavailable';
+          }
+        }
       }
 
       if (startRes.streamPath) {
@@ -560,8 +818,11 @@ export async function startScreenCaptureSession(options: {
         session: {
           stream,
           videoTrack,
-          audioTrack: null,
-          hasSystemAudio: false,
+          audioTrack: playbackAudioTrack,
+          hasSystemAudio: Boolean(
+            playbackAudioTrack && playbackAudioTrack.readyState === 'live'
+          ),
+          initialAudioState,
           stop,
           getStats,
           requestImmediateFrame: pushCanvasFrame,
@@ -602,8 +863,9 @@ export async function startScreenCaptureSession(options: {
     };
 
     try {
-      // Request tab/system audio alongside video with speech DSP disabled so media audio
-      // stays clean while microphone echoCancellation prevents acoustic echo.
+      // Request tab/system audio alongside video with speech DSP disabled AND restrictOwnAudio
+      // enabled so Chrome/Edge Desktop excludes HorizonChat's own call <audio> playback from
+      // Windows/macOS system-audio loopback (preventing call audio from leaking into screen audio).
       stream = await mediaDevices.getDisplayMedia({
         video: {
           frameRate: { ideal: 30, max: 30 },
@@ -613,8 +875,11 @@ export async function startScreenCaptureSession(options: {
           noiseSuppression: false,
           autoGainControl: false,
           suppressLocalAudioPlayback: false,
+          restrictOwnAudio: true,
         } as MediaTrackConstraints,
-      });
+        selfBrowserSurface: 'exclude',
+        systemAudio: 'include',
+      } as DisplayMediaStreamOptions);
     } catch (firstErr) {
       if (isPermissionError(firstErr)) {
         throw firstErr;
@@ -624,19 +889,36 @@ export async function startScreenCaptureSession(options: {
           video: {
             frameRate: { ideal: 30, max: 30 },
           },
-          audio: true,
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            suppressLocalAudioPlayback: false,
+          } as MediaTrackConstraints,
         });
       } catch (secondErr) {
         if (isPermissionError(secondErr)) {
           throw secondErr;
         }
-        // Final fallback for browsers/OSes where display audio capture is unsupported
-        stream = await mediaDevices.getDisplayMedia({
-          video: {
-            frameRate: { ideal: 30, max: 30 },
-          },
-          audio: false,
-        });
+        try {
+          stream = await mediaDevices.getDisplayMedia({
+            video: {
+              frameRate: { ideal: 30, max: 30 },
+            },
+            audio: true,
+          });
+        } catch (thirdErr) {
+          if (isPermissionError(thirdErr)) {
+            throw thirdErr;
+          }
+          // Final fallback for browsers/OSes where display audio capture is unsupported
+          stream = await mediaDevices.getDisplayMedia({
+            video: {
+              frameRate: { ideal: 30, max: 30 },
+            },
+            audio: false,
+          });
+        }
       }
     }
 
@@ -725,6 +1007,17 @@ export async function addNativeAudioFocusListener(
   if (!isNativeAndroidCallPlatform()) return null;
   try {
     return await HorizonCallNative.addListener('audioFocusChanged', cb);
+  } catch {
+    return null;
+  }
+}
+
+export async function addNativeAudioRouteListener(
+  cb: (ev: NativeAudioRouteChangedEvent) => void
+): Promise<PluginListenerHandle | null> {
+  if (!isNativeAndroidCallPlatform()) return null;
+  try {
+    return await HorizonCallNative.addListener('audioRouteChanged', cb);
   } catch {
     return null;
   }

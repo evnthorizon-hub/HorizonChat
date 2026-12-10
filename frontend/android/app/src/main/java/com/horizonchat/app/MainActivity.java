@@ -3,7 +3,11 @@ package com.horizonchat.app;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.content.res.Configuration;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebResourceRequest;
@@ -23,6 +27,15 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(HorizonCallPlugin.class);
         super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                try {
+                    am.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE);
+                } catch (Exception ignored) {
+                }
+            }
+        }
         createMessagesNotificationChannel();
         createCallsNotificationChannel();
         if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -47,10 +60,10 @@ public class MainActivity extends BridgeActivity {
                         WebView view,
                         WebResourceRequest request
                     ) {
-                        WebResourceResponse screenFrame =
-                            HorizonCallPlugin.tryInterceptScreenFrame(request);
-                        if (screenFrame != null) {
-                            return screenFrame;
+                        WebResourceResponse screenMedia =
+                            HorizonCallPlugin.tryInterceptScreenMedia(request);
+                        if (screenMedia != null) {
+                            return screenMedia;
                         }
                         return super.shouldInterceptRequest(view, request);
                     }
@@ -60,12 +73,32 @@ public class MainActivity extends BridgeActivity {
                 new WebViewListener() {
                     @Override
                     public void onPageLoaded(WebView loadedWebView) {
-                        if (getWindow() != null) {
-                            ViewCompat.requestApplyInsets(getWindow().getDecorView());
-                        }
+                        requestSystemInsetsRefresh();
                     }
                 }
             );
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        requestSystemInsetsRefresh();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        requestSystemInsetsRefresh();
+    }
+
+    private void requestSystemInsetsRefresh() {
+        if (getWindow() != null && getWindow().getDecorView() != null) {
+            getWindow().getDecorView().post(() -> {
+                if (getWindow() != null && getWindow().getDecorView() != null) {
+                    ViewCompat.requestApplyInsets(getWindow().getDecorView());
+                }
+            });
         }
     }
 

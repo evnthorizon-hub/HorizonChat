@@ -212,6 +212,42 @@
   }
 }
 
+/* Safe-area-aware call & screen-share overlays (unlayered so Tailwind utilities never
+   override Android 15/16 Capacitor --safe-area-inset-* status bar, cutout, or nav bar clearance) */
+.safe-call-overlay {
+  padding-block-start: calc(var(--hc-safe-top) + 0.75rem);
+  padding-block-end: calc(var(--hc-safe-bottom) + 0.875rem);
+  padding-inline-start: max(0.75rem, calc(var(--hc-safe-left) + 0.75rem));
+  padding-inline-end: max(0.75rem, calc(var(--hc-safe-right) + 0.75rem));
+}
+
+@media (min-width: 640px) {
+  .safe-call-overlay {
+    padding-inline-start: max(1rem, calc(var(--hc-safe-left) + 1rem));
+    padding-inline-end: max(1rem, calc(var(--hc-safe-right) + 1rem));
+  }
+}
+
+.safe-call-overlay-compact {
+  padding-block-start: calc(var(--hc-safe-top) + 0.375rem);
+  padding-block-end: calc(var(--hc-safe-bottom) + 0.375rem);
+  padding-inline-start: max(0.5rem, calc(var(--hc-safe-left) + 0.5rem));
+  padding-inline-end: max(0.5rem, calc(var(--hc-safe-right) + 0.5rem));
+}
+
+.safe-fullscreen-stage {
+  padding-block-start: var(--hc-safe-top);
+  padding-block-end: var(--hc-safe-bottom);
+  padding-inline-start: var(--hc-safe-left);
+  padding-inline-end: var(--hc-safe-right);
+}
+
+.safe-minimized-call-bar {
+  top: calc(var(--hc-safe-top) + 4.125rem);
+  left: max(0.75rem, calc(var(--hc-safe-left) + 0.5rem));
+  right: max(0.75rem, calc(var(--hc-safe-right) + 0.5rem));
+}
+
 /* Container-aware sidebar create/join form rows */
 .hc-sidebar-forms {
   container: sidebar-forms / inline-size;
