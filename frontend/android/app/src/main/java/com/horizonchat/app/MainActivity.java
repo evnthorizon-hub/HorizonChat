@@ -6,19 +6,25 @@ import android.app.NotificationManager;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import android.os.Bundle;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.view.ViewCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
     public static final String MESSAGES_CHANNEL_ID = "horizonchat_messages";
+    public static final String CALLS_CHANNEL_ID = "horizonchat_calls";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(HorizonCallPlugin.class);
         super.onCreate(savedInstanceState);
         createMessagesNotificationChannel();
+        createCallsNotificationChannel();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             WebSettings settings = webView.getSettings();
@@ -33,6 +39,22 @@ public class MainActivity extends BridgeActivity {
                 isDebuggable
                     ? WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     : WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            );
+            this.bridge.setWebViewClient(
+                new BridgeWebViewClient(this.bridge) {
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(
+                        WebView view,
+                        WebResourceRequest request
+                    ) {
+                        WebResourceResponse screenFrame =
+                            HorizonCallPlugin.tryInterceptScreenFrame(request);
+                        if (screenFrame != null) {
+                            return screenFrame;
+                        }
+                        return super.shouldInterceptRequest(view, request);
+                    }
+                }
             );
             this.bridge.addWebViewListener(
                 new WebViewListener() {
@@ -59,6 +81,24 @@ public class MainActivity extends BridgeActivity {
                 NotificationManager.IMPORTANCE_HIGH
             );
             channel.setDescription("Generic new message alerts");
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+            channel.enableVibration(true);
+            manager.createNotificationChannel(channel);
+        }
+    }
+
+    private void createCallsNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null) {
+                return;
+            }
+            NotificationChannel channel = new NotificationChannel(
+                CALLS_CHANNEL_ID,
+                "Incoming Voice Calls",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Generic incoming voice call alerts");
             channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             channel.enableVibration(true);
             manager.createNotificationChannel(channel);

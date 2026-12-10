@@ -19,6 +19,11 @@ import {
   MessageSquarePlus,
   Mic,
   Pause,
+  Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOff,
+  PhoneOutgoing,
   Play,
   Plus,
   QrCode,
@@ -39,6 +44,7 @@ import {
   API_BASE_URL,
   approveDeviceLink,
   buildRoomWebSocketUrl,
+  buildUserWebSocketUrl,
   claimPeerPreKeyBundle,
   clearStoredAccessKey,
   clearStoredToken,
@@ -46,6 +52,7 @@ import {
   createRoom,
   deleteConversation,
   deleteRoomMessage,
+  fetchActiveCall,
   fetchDeviceLinkRequest,
   fetchPreKeyStatus,
   fetchRoomMessages,
@@ -84,6 +91,11 @@ import {
   WebPushSubscriptionPayload,
 } from './api';
 import { AvatarBadge } from './avatars';
+import { CallOverlay } from './components/CallOverlay';
+import {
+  createInitialCallState,
+  HorizonWebRtcCallController,
+} from './callManager';
 import { HorizonLogoMark, HorizonStartupSplash } from './components/HorizonBrand';
 import {
   CachedDecryptedMessageV2,
@@ -143,6 +155,7 @@ import {
   MediaPickerTab,
 } from './components/ComposerMediaPicker';
 import { InviteModal } from './components/InviteModal';
+import { QrScannerModal } from './components/QrScannerModal';
 import { ActiveLinkSessionView, ProfileModal } from './components/ProfileModal';
 import {
   HorizonHistoryState,
@@ -156,6 +169,9 @@ import {
   parseRoomIdFromLocation,
 } from './navigation';
 import {
+  ActiveCallUiState,
+  CallHistoryEventData,
+  CallSignalingEvent,
   ChatMessage,
   DecryptedVoiceData,
   Room,
@@ -166,26 +182,178 @@ import {
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '🔥', '😮', '🎉'];
 
-function mergeMessagesChronologically(
+export function parseCallHistoryPayload(
+  rawContent: string
+): CallHistoryEventData | null {
+  if (!rawContent) return null;
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.call_id !== 'string' ||
+      typeof parsed.caller_id !== 'string' ||
+      typeof parsed.callee_id !== 'string'
+    ) {
+      return null;
+    }
+    const rawOutcome = String(parsed.outcome || 'missed');
+    const outcome: CallHistoryEventData['outcome'] =
+      rawOutcome === 'completed' ||
+      rawOutcome === 'missed' ||
+      rawOutcome === 'rejected' ||
+      rawOutcome === 'cancelled' ||
+      rawOutcome === 'failed'
+        ? rawOutcome
+        : 'missed';
+    const rawDur = Number(parsed.duration_seconds);
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      call_id: parsed.call_id,
+      caller_id: parsed.caller_id,
+      callee_id: parsed.callee_id,
+      outcome,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+      duration_seconds:
+        Number.isFinite(rawDur) && rawDur >= 0 ? Math.floor(rawDur) : 0,
+      started_at:
+        typeof parsed.started_at === 'string' ? parsed.started_at : undefined,
+      answered_at:
+        typeof parsed.answered_at === 'string' ? parsed.answered_at : null,
+      ended_at: typeof parsed.ended_at === 'string' ? parsed.ended_at : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatCallHistoryDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function describeCallHistoryForUser(
+  data: CallHistoryEventData,
+  selfUserId: string
+): {
+  label: string;
+  durationLabel: string | null;
+  isMissed: boolean;
+  isOutgoing: boolean;
+  isRejected: boolean;
+  previewText: string;
+} {
+  const isOutgoing = data.caller_id === selfUserId;
+  if (data.outcome === 'completed') {
+    const dur = formatCallHistoryDuration(data.duration_seconds);
+    const label = isOutgoing ? 'Outgoing voice call' : 'Incoming voice call';
+    return {
+      label,
+      durationLabel: dur,
+      isMissed: false,
+      isOutgoing,
+      isRejected: false,
+      previewText: `📞 ${label} · ${dur}`,
+    };
+  }
+  if (data.outcome === 'rejected') {
+    const label = isOutgoing
+      ? data.reason === 'busy'
+        ? 'Call busy'
+        : 'Call declined'
+      : 'Declined voice call';
+    return {
+      label,
+      durationLabel: null,
+      isMissed: false,
+      isOutgoing,
+      isRejected: true,
+      previewText: `📞 ${label}`,
+    };
+  }
+  if (data.outcome === 'cancelled') {
+    if (isOutgoing) {
+      return {
+        label: 'Cancelled voice call',
+        durationLabel: null,
+        isMissed: false,
+        isOutgoing: true,
+        isRejected: false,
+        previewText: '📞 Cancelled voice call',
+      };
+    }
+    return {
+      label: 'Missed voice call',
+      durationLabel: null,
+      isMissed: true,
+      isOutgoing: false,
+      isRejected: false,
+      previewText: '📵 Missed voice call',
+    };
+  }
+  // 'missed' (ring timeout) or unanswered failure
+  if (isOutgoing) {
+    return {
+      label: 'No answer',
+      durationLabel: null,
+      isMissed: false,
+      isOutgoing: true,
+      isRejected: false,
+      previewText: '📞 No answer',
+    };
+  }
+  return {
+    label: 'Missed voice call',
+    durationLabel: null,
+    isMissed: true,
+    isOutgoing: false,
+    isRejected: false,
+    previewText: '📵 Missed voice call',
+  };
+}
+
+export function mergeMessagesChronologically(
   existing: ChatMessage[],
   incoming: ChatMessage[]
 ): ChatMessage[] {
   if (incoming.length === 0) return existing;
   const byId = new Map<string, ChatMessage>();
+  const callEventIdByClientKey = new Map<string, string>();
   for (const m of existing) {
     byId.set(m.id, m);
+    if (m.message_type === 'call_event' && m.client_msg_id) {
+      callEventIdByClientKey.set(m.client_msg_id, m.id);
+    }
   }
   for (const m of incoming) {
-    const prev = byId.get(m.id);
+    let targetId = m.id;
+    if (
+      m.message_type === 'call_event' &&
+      m.client_msg_id &&
+      callEventIdByClientKey.has(m.client_msg_id)
+    ) {
+      targetId = callEventIdByClientKey.get(m.client_msg_id)!;
+    }
+    const prev = byId.get(targetId);
     if (!prev) {
       byId.set(m.id, m);
+      if (m.message_type === 'call_event' && m.client_msg_id) {
+        callEventIdByClientKey.set(m.client_msg_id, m.id);
+      }
     } else {
       const isDeleted = Boolean(
         m.deleted_for_everyone || prev.deleted_for_everyone
       );
-      byId.set(m.id, {
+      byId.set(targetId, {
         ...prev,
         ...m,
+        id: targetId,
         seq_id:
           typeof m.seq_id === 'number'
             ? m.seq_id
@@ -528,6 +696,7 @@ export const App: React.FC = () => {
   const [newRoomName, setNewRoomName] = useState('');
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const joinCodeInputRef = useRef<HTMLInputElement | null>(null);
   const [joiningRoom, setJoiningRoom] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -538,6 +707,7 @@ export const App: React.FC = () => {
   const messageContextPopoverId = useId();
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [qrScannerModalOpen, setQrScannerModalOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [detailsModalOpen, setDetailsModalOpen] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
@@ -552,6 +722,19 @@ export const App: React.FC = () => {
     useState<ChatMessage | null>(null);
   const [pendingDeleteRoom, setPendingDeleteRoom] = useState<Room | null>(null);
   const [deletingInProgress, setDeletingInProgress] = useState(false);
+
+  // One-to-one WebRTC voice calling + in-call screen sharing state
+  const [callState, setCallState] = useState<ActiveCallUiState>(() =>
+    createInitialCallState()
+  );
+  const [remoteCallAudioStream, setRemoteCallAudioStream] =
+    useState<MediaStream | null>(null);
+  const [remoteCallScreenStream, setRemoteCallScreenStream] =
+    useState<MediaStream | null>(null);
+  const callControllerRef = useRef<HorizonWebRtcCallController | null>(null);
+  const userWsRef = useRef<WebSocket | null>(null);
+  const callStateRef = useRef<ActiveCallUiState>(callState);
+  callStateRef.current = callState;
   const [copiedOwnFp, setCopiedOwnFp] = useState(false);
   const [copiedPeerFp, setCopiedPeerFp] = useState(false);
   const [copiedDetailsCode, setCopiedDetailsCode] = useState(false);
@@ -937,6 +1120,7 @@ export const App: React.FC = () => {
   const closeAllModalsStateOnly = useCallback(() => {
     setProfileModalOpen(false);
     setInviteModalOpen(false);
+    setQrScannerModalOpen(false);
     setDetailsModalOpen(false);
     setSecurityModalOpen(false);
     setPendingDeleteEveryoneMsg(null);
@@ -958,6 +1142,7 @@ export const App: React.FC = () => {
       }
       if (modal === 'profile') setProfileModalOpen(true);
       else if (modal === 'invite') setInviteModalOpen(true);
+      else if (modal === 'qr_scanner') setQrScannerModalOpen(true);
       else if (modal === 'details') setDetailsModalOpen(true);
       else if (modal === 'security') setSecurityModalOpen(true);
       else if (modal === 'delete_everyone' && options?.deleteEveryoneMsg) {
@@ -966,7 +1151,7 @@ export const App: React.FC = () => {
         setPendingDeleteRoom(options.deleteRoom);
       }
 
-      const isRoomScopedModal = modal !== 'profile';
+      const isRoomScopedModal = modal !== 'profile' && modal !== 'qr_scanner';
       const baseView: NavViewId =
         activeRoomIdRef.current &&
         (navStateRef.current.view === 'chat' || isRoomScopedModal)
@@ -991,6 +1176,7 @@ export const App: React.FC = () => {
     (modal: NavModalId) => {
       if (modal === 'profile') setProfileModalOpen(false);
       else if (modal === 'invite') setInviteModalOpen(false);
+      else if (modal === 'qr_scanner') setQrScannerModalOpen(false);
       else if (modal === 'details') setDetailsModalOpen(false);
       else if (modal === 'security') setSecurityModalOpen(false);
       else if (modal === 'delete_everyone') setPendingDeleteEveryoneMsg(null);
@@ -1131,6 +1317,7 @@ export const App: React.FC = () => {
           const effectiveModal = navStateRef.current.modal;
           setProfileModalOpen(effectiveModal === 'profile');
           setInviteModalOpen(effectiveModal === 'invite' && roomExists);
+          setQrScannerModalOpen(effectiveModal === 'qr_scanner');
           setDetailsModalOpen(effectiveModal === 'details' && roomExists);
           setSecurityModalOpen(effectiveModal === 'security' && roomExists);
           if (effectiveModal !== 'delete_everyone') {
@@ -1186,7 +1373,9 @@ export const App: React.FC = () => {
           ? 'security'
           : inviteModalOpen
             ? 'invite'
-            : detailsModalOpen
+            : qrScannerModalOpen
+              ? 'qr_scanner'
+              : detailsModalOpen
               ? 'details'
               : profileModalOpen
                 ? 'profile'
@@ -1210,6 +1399,7 @@ export const App: React.FC = () => {
     mobileShowChat,
     profileModalOpen,
     inviteModalOpen,
+    qrScannerModalOpen,
     detailsModalOpen,
     securityModalOpen,
     pendingDeleteEveryoneMsg,
@@ -1219,6 +1409,16 @@ export const App: React.FC = () => {
   // Android (Capacitor) Hardware/System Back Button Handler (single listener, zero leaks)
   const androidBackHandlerRef = useRef<() => void>(() => {});
   androidBackHandlerRef.current = () => {
+    // 0. If full voice-call overlay is open, minimize to top bar rather than dropping call
+    const currentCall = callStateRef.current;
+    if (
+      currentCall.status !== 'idle' &&
+      currentCall.status !== 'incoming_ringing' &&
+      !currentCall.minimized
+    ) {
+      callControllerRef.current?.setMinimized(true);
+      return;
+    }
     // 1. Close topmost destructive confirmation dialog first
     if (pendingDeleteEveryoneMsg) {
       closeNavModal('delete_everyone');
@@ -1252,6 +1452,10 @@ export const App: React.FC = () => {
     }
     if (inviteModalOpen) {
       closeNavModal('invite');
+      return;
+    }
+    if (qrScannerModalOpen) {
+      closeNavModal('qr_scanner');
       return;
     }
     if (detailsModalOpen) {
@@ -1810,6 +2014,222 @@ export const App: React.FC = () => {
     applyLocalMessageDeletion,
     applyLocalConversationDeletion,
   ]);
+
+  // Initialize WebRTC 1-to-1 voice call & screen-sharing controller
+  useEffect(() => {
+    const controller = new HorizonWebRtcCallController({
+      getSelfUserId: () => userIdRef.current,
+      sendSignal: (payload) => {
+        const userSocket = userWsRef.current;
+        if (userSocket && userSocket.readyState === WebSocket.OPEN) {
+          userSocket.send(JSON.stringify(payload));
+          return true;
+        }
+        const roomSocket = wsRef.current;
+        if (roomSocket && roomSocket.readyState === WebSocket.OPEN) {
+          roomSocket.send(JSON.stringify(payload));
+          return true;
+        }
+        return false;
+      },
+      onStateChange: (nextState) => {
+        setCallState(nextState);
+        if (nextState.error) {
+          setActionError(nextState.error);
+        }
+      },
+      onRemoteAudioStream: (stream) => {
+        setRemoteCallAudioStream(stream);
+      },
+      onRemoteScreenStream: (stream) => {
+        setRemoteCallScreenStream(stream);
+      },
+      onCallHistoryMessage: (roomId, historyMsg) => {
+        updateRoomMessagesCache(roomId, (prev) =>
+          mergeMessagesChronologically(prev, [historyMsg])
+        );
+        setRooms((prevRooms) =>
+          prevRooms.map((r) =>
+            r.id === roomId ? { ...r, last_message: historyMsg } : r
+          )
+        );
+      },
+      onFeedback: (msg) => {
+        showFeedback(msg);
+      },
+    });
+    callControllerRef.current = controller;
+
+    const onOnline = () => controller.handleNetworkOnline();
+    const onOffline = () => controller.handleNetworkOffline();
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      void controller.cleanupCall();
+      if (callControllerRef.current === controller) {
+        callControllerRef.current = null;
+      }
+    };
+  }, [showFeedback, updateRoomMessagesCache]);
+
+  // Persistent authenticated /ws/user signaling connection for incoming calls across all screens
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let attempts = 0;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const syncPendingCall = () => {
+      fetchActiveCall()
+        .then((res) => {
+          if (!cancelled) {
+            callControllerRef.current?.reconcileServerActiveCall(res?.call ?? null);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const connectUserSignaling = () => {
+      if (cancelled) return;
+      const protocols = getWebSocketProtocols();
+      if (protocols.length < 2) return;
+      const wsUrl = buildUserWebSocketUrl();
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl, protocols);
+      } catch {
+        return;
+      }
+      userWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (cancelled) {
+          ws.close();
+          return;
+        }
+        attempts = 0;
+        clearTimers();
+        heartbeatTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              // ignore
+            }
+          }
+        }, 25_000);
+        // Flush any queued ICE restart / SDP offer and reconcile any in-progress call with server
+        const callCtrl = callControllerRef.current;
+        if (callCtrl) {
+          callCtrl.handleSignalingConnected();
+          if (callCtrl.getState().status !== 'idle') {
+            syncPendingCall();
+          }
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const data = JSON.parse(event.data) as WsIncomingEvent;
+          if (
+            data.type === 'call_ringing' ||
+            data.type === 'call_incoming' ||
+            data.type === 'call_accepted' ||
+            data.type === 'call_answered_elsewhere' ||
+            data.type === 'call_busy' ||
+            data.type === 'call_offer' ||
+            data.type === 'call_answer' ||
+            data.type === 'call_ice' ||
+            data.type === 'call_screen_state' ||
+            data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_screen_pause_state' ||
+            data.type === 'call_ended'
+          ) {
+            void callControllerRef.current?.handleSignalingEvent(
+              data as CallSignalingEvent
+            );
+          } else if (data.type === 'error' && data.message) {
+            setActionError(data.message);
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (userWsRef.current === ws) {
+          userWsRef.current = null;
+        }
+        clearTimers();
+        if (cancelled || ev.code === 1008) return;
+        const delayMs = Math.min(1500 * Math.pow(1.8, attempts), 15_000);
+        attempts += 1;
+        reconnectTimer = window.setTimeout(() => {
+          if (!cancelled) connectUserSignaling();
+        }, delayMs);
+      };
+    };
+
+    connectUserSignaling();
+
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        syncPendingCall();
+        if (!userWsRef.current || userWsRef.current.readyState === WebSocket.CLOSED) {
+          connectUserSignaling();
+        }
+      }
+    };
+    const onOnline = () => {
+      attempts = 0;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (
+        !userWsRef.current ||
+        userWsRef.current.readyState === WebSocket.CLOSED ||
+        userWsRef.current.readyState === WebSocket.CLOSING
+      ) {
+        connectUserSignaling();
+      } else if (userWsRef.current.readyState === WebSocket.OPEN) {
+        callControllerRef.current?.handleSignalingConnected();
+        syncPendingCall();
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      cancelled = true;
+      clearTimers();
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('online', onOnline);
+      if (userWsRef.current) {
+        userWsRef.current.onclose = null;
+        userWsRef.current.close();
+        userWsRef.current = null;
+      }
+    };
+  }, [user?.id]);
 
   // Register Android FCM push notifications on native Capacitor Android runtime
   useEffect(() => {
@@ -2864,6 +3284,29 @@ export const App: React.FC = () => {
           continue;
         }
 
+        // 0b. Call history timeline entries (structured server metadata, never E2EE media)
+        if (m.message_type === 'call_event') {
+          const parsedCall = parseCallHistoryPayload(m.content);
+          if (parsedCall) {
+            const desc = describeCallHistoryForUser(parsedCall, currentUserId);
+            decryptedList.push({
+              ...m,
+              call_event_data: parsedCall,
+              decrypted_text: desc.previewText,
+              is_encrypted: false,
+              decryption_failed: false,
+            });
+          } else {
+            decryptedList.push({
+              ...m,
+              decrypted_text: '📞 Voice call',
+              is_encrypted: false,
+              decryption_failed: false,
+            });
+          }
+          continue;
+        }
+
         // 1. Check in-memory decrypted cache first (prevents re-running ratchet on metadata updates)
         const memKeyId = `${m.room_id}:${m.id}`;
         const parsedV2Header = isEncryptedEnvelopeV2(m.content)
@@ -3232,6 +3675,13 @@ export const App: React.FC = () => {
         const lastMsg = r.last_message;
         if (lastMsg.deleted_for_everyone) {
           updates[r.id] = 'This message was deleted';
+          continue;
+        }
+        if (lastMsg.message_type === 'call_event') {
+          const parsedCall = parseCallHistoryPayload(lastMsg.content);
+          updates[r.id] = parsedCall
+            ? describeCallHistoryForUser(parsedCall, currentUserId).previewText
+            : '📞 Voice call';
           continue;
         }
         if (!isEncryptedEnvelope(lastMsg.content)) {
@@ -3735,9 +4185,27 @@ export const App: React.FC = () => {
             );
           } else if (data.type === 'conversation_deleted') {
             applyLocalConversationDeletion(data.room_id);
+          } else if (
+            data.type === 'call_ringing' ||
+            data.type === 'call_incoming' ||
+            data.type === 'call_accepted' ||
+            data.type === 'call_answered_elsewhere' ||
+            data.type === 'call_busy' ||
+            data.type === 'call_offer' ||
+            data.type === 'call_answer' ||
+            data.type === 'call_ice' ||
+            data.type === 'call_screen_state' ||
+            data.type === 'call_screen_state_rejected' ||
+            data.type === 'call_screen_pause_state' ||
+            data.type === 'call_ended'
+          ) {
+            void callControllerRef.current?.handleSignalingEvent(
+              data as CallSignalingEvent
+            );
           } else if (data.type === 'prekeys_low') {
             checkAndReplenishPreKeys(data.remaining_opks);
           } else if (data.type === 'session_revoked') {
+            void callControllerRef.current?.cleanupCall();
             unregisterPushToken().catch(() => {});
             unregisterWebPushSubscription().catch(() => {});
             clearStoredToken();
@@ -3886,25 +4354,48 @@ export const App: React.FC = () => {
     }
   };
 
+  const joinRoomWithCode = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.trim();
+      if (!code || joiningRoom) return;
+      setJoiningRoom(true);
+      setActionError(null);
+      try {
+        const res = await joinRoomByCode(code);
+        upsertRoom(res.room);
+        setJoinCodeInput('');
+        navigateToRoom(res.room.id);
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to join room.'
+        );
+      } finally {
+        setJoiningRoom(false);
+      }
+    },
+    [joiningRoom, upsertRoom, navigateToRoom]
+  );
+
   const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    const code = joinCodeInput.trim();
-    if (!code || joiningRoom) return;
-    setJoiningRoom(true);
-    setActionError(null);
-    try {
-      const res = await joinRoomByCode(code);
-      upsertRoom(res.room);
-      setJoinCodeInput('');
-      navigateToRoom(res.room.id);
-    } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to join room.'
-      );
-    } finally {
-      setJoiningRoom(false);
-    }
+    await joinRoomWithCode(joinCodeInput);
   };
+
+  const handleQrCodeScanned = useCallback(
+    (inviteCode: string) => {
+      closeNavModal('qr_scanner');
+      setJoinCodeInput(inviteCode);
+      void joinRoomWithCode(inviteCode);
+    },
+    [closeNavModal, joinRoomWithCode]
+  );
+
+  const handleQrManualFallback = useCallback(() => {
+    closeNavModal('qr_scanner');
+    window.setTimeout(() => {
+      joinCodeInputRef.current?.focus();
+    }, 0);
+  }, [closeNavModal]);
 
   const handleSaveProfile = async (displayName: string, avatar: string) => {
     const res = await updateProfile(displayName, avatar);
@@ -5411,6 +5902,7 @@ export const App: React.FC = () => {
                 className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-zinc-500"
               />
               <input
+                ref={joinCodeInputRef}
                 type="text"
                 name="invite_code"
                 size={1}
@@ -5427,6 +5919,18 @@ export const App: React.FC = () => {
                 className="min-h-11 w-full min-w-0 text-ellipsis rounded-xl border border-white/[0.08] bg-[#09090f] py-2 pl-8.5 pr-3 font-mono text-base tracking-normal text-white [&:not(:placeholder-shown)]:uppercase placeholder:font-sans placeholder:text-[13px] placeholder:tracking-normal placeholder:text-zinc-500 outline-none transition focus:border-violet-500 md:min-h-9.5 md:py-1.5 md:text-xs md:placeholder:text-xs"
               />
             </div>
+            <button
+              type="button"
+              disabled={joiningRoom}
+              onClick={() => openNavModal('qr_scanner')}
+              data-testid="scan-qr-btn"
+              aria-label="Scan QR Code to join room"
+              title="Scan QR Code"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-violet-500/30 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 hover:text-white disabled:opacity-40 md:min-h-9.5 md:px-2.5 md:py-1.5"
+            >
+              <QrCode className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Scan QR</span>
+            </button>
             <button
               type="submit"
               disabled={joiningRoom || !joinCodeInput.trim()}
@@ -5668,7 +6172,30 @@ export const App: React.FC = () => {
                 </button>
               </div>
 
-              <div className="relative flex shrink-0 items-center">
+              <div className="relative flex shrink-0 items-center gap-1.5">
+                {activeRoom.peer && (
+                  <button
+                    type="button"
+                    data-testid="start-voice-call-btn"
+                    disabled={callState.status !== 'idle'}
+                    aria-label={`Start voice call with ${activeRoom.peer.display_name}`}
+                    title="Voice call"
+                    onClick={() => {
+                      if (!activeRoom.peer) return;
+                      void callControllerRef.current?.startOutgoingCall(
+                        activeRoom.id,
+                        {
+                          id: activeRoom.peer.id,
+                          display_name: activeRoom.peer.display_name,
+                          avatar: activeRoom.peer.avatar,
+                        }
+                      );
+                    }}
+                    className="header-icon-btn inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.03] text-zinc-300 transition hover:bg-violet-500/20 hover:text-violet-200 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Phone className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="open-header-menu-btn"
@@ -5977,6 +6504,79 @@ export const App: React.FC = () => {
                     </div>
                   )}
                   {messages.map((msg, idx) => {
+                    if (msg.message_type === 'call_event') {
+                      const callData =
+                        msg.call_event_data ||
+                        parseCallHistoryPayload(msg.content);
+                      const summary = callData
+                        ? describeCallHistoryForUser(callData, user.id)
+                        : {
+                            label: 'Voice call',
+                            durationLabel: null,
+                            isMissed: false,
+                            isOutgoing: msg.sender_id === user.id,
+                            isRejected: false,
+                            previewText: '📞 Voice call',
+                          };
+                      return (
+                        <div
+                          key={msg.id}
+                          data-testid="call-history-item"
+                          data-call-id={callData?.call_id || msg.id}
+                          data-call-outcome={callData?.outcome || 'unknown'}
+                          data-call-missed={summary.isMissed ? 'true' : 'false'}
+                          className="my-2 flex justify-center px-2"
+                        >
+                          <div
+                            className={`inline-flex max-w-[90%] items-center gap-2 rounded-2xl border px-3.5 py-1.5 text-xs shadow-sm ${
+                              summary.isMissed
+                                ? 'border-rose-500/30 bg-rose-500/12 text-rose-200'
+                                : summary.isRejected
+                                  ? 'border-amber-500/20 bg-amber-500/10 text-amber-100/90'
+                                  : 'border-white/[0.08] bg-[#141422]/90 text-zinc-200'
+                            }`}
+                          >
+                            {summary.isMissed ? (
+                              <PhoneMissed
+                                className="h-3.5 w-3.5 shrink-0 text-rose-400"
+                                aria-hidden="true"
+                              />
+                            ) : summary.isRejected ? (
+                              <PhoneOff
+                                className="h-3.5 w-3.5 shrink-0 text-amber-300"
+                                aria-hidden="true"
+                              />
+                            ) : summary.isOutgoing ? (
+                              <PhoneOutgoing
+                                className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <PhoneIncoming
+                                className="h-3.5 w-3.5 shrink-0 text-violet-300"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="font-medium">{summary.label}</span>
+                            {summary.durationLabel && (
+                              <span
+                                data-testid="call-history-duration"
+                                className="font-mono text-[11px] opacity-80"
+                              >
+                                · {summary.durationLabel}
+                              </span>
+                            )}
+                            <time
+                              dateTime={msg.created_at}
+                              className="text-[10px] opacity-65"
+                            >
+                              {formatTime(msg.created_at)}
+                            </time>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     const isMine = msg.sender_id === user.id;
                     const displayContent = msg.decrypted_text ?? msg.content;
                     const parentMsg = msg.reply_to_id
@@ -5991,6 +6591,7 @@ export const App: React.FC = () => {
                     const nextTimeMs = nextMsg ? Date.parse(nextMsg.created_at) : NaN;
                     const isSameSenderAsPrev = Boolean(
                       prevMsg &&
+                        prevMsg.message_type !== 'call_event' &&
                         prevMsg.sender_id === msg.sender_id &&
                         (!Number.isFinite(msgTimeMs) ||
                           !Number.isFinite(prevTimeMs) ||
@@ -5998,6 +6599,7 @@ export const App: React.FC = () => {
                     );
                     const isSameSenderAsNext = Boolean(
                       nextMsg &&
+                        nextMsg.message_type !== 'call_event' &&
                         nextMsg.sender_id === msg.sender_id &&
                         (!Number.isFinite(msgTimeMs) ||
                           !Number.isFinite(nextTimeMs) ||
@@ -7598,6 +8200,55 @@ export const App: React.FC = () => {
           </div>
         </div>
       </dialog>
+      {/* Camera QR Code Room Scanner Modal */}
+      <QrScannerModal
+        open={qrScannerModalOpen}
+        busy={joiningRoom}
+        onClose={() => closeNavModal('qr_scanner')}
+        onManualFallback={handleQrManualFallback}
+        onCodeScanned={handleQrCodeScanned}
+      />
+
+      {/* One-to-One Encrypted Voice Call & In-Call Screen Sharing Overlay */}
+      <CallOverlay
+        callState={callState}
+        remoteAudioStream={remoteCallAudioStream}
+        remoteScreenStream={remoteCallScreenStream}
+        onAccept={() => {
+          void callControllerRef.current?.acceptIncomingCall();
+        }}
+        onReject={() => {
+          void callControllerRef.current?.rejectIncomingCall();
+        }}
+        onCancel={() => {
+          void callControllerRef.current?.cancelOutgoingCall();
+        }}
+        onEnd={() => {
+          void callControllerRef.current?.endCall('hangup');
+        }}
+        onToggleMute={() => {
+          callControllerRef.current?.toggleMute();
+        }}
+        onToggleSpeaker={() => {
+          void callControllerRef.current?.toggleSpeaker();
+        }}
+        onToggleScreenShare={() => {
+          if (callState.localScreenSharing) {
+            void callControllerRef.current?.stopScreenShare();
+          } else {
+            void callControllerRef.current?.startScreenShare();
+          }
+        }}
+        onToggleScreenAudioMute={() => {
+          callControllerRef.current?.toggleScreenAudioMute();
+        }}
+        onToggleRemoteScreenPause={() => {
+          callControllerRef.current?.toggleRemoteScreenPause();
+        }}
+        onToggleMinimize={(minimized) => {
+          callControllerRef.current?.setMinimized(minimized);
+        }}
+      />
     </div>
   );
 };

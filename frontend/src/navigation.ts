@@ -1,6 +1,7 @@
 export type NavModalId =
   | 'profile'
   | 'invite'
+  | 'qr_scanner'
   | 'details'
   | 'security'
   | 'delete_everyone'
@@ -20,6 +21,7 @@ const VALID_ROOM_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const VALID_MODALS: ReadonlySet<string> = new Set<NavModalId>([
   'profile',
   'invite',
+  'qr_scanner',
   'details',
   'security',
   'delete_everyone',
@@ -127,6 +129,7 @@ export function buildDocumentTitle(
   const modalLabels: Record<NavModalId, string> = {
     profile: 'Identity',
     invite: 'Invite',
+    qr_scanner: 'Scan QR Code',
     details: 'Conversation Details',
     security: 'Security',
     delete_everyone: 'Delete Message',

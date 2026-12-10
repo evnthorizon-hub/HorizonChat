@@ -21,7 +21,7 @@
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
-		Permissions-Policy "camera=(), geolocation=(), microphone=(self), payment=(), usb=(), focus-without-user-activation=()"
+		Permissions-Policy "camera=(self), geolocation=(), microphone=(self), display-capture=(self), payment=(), usb=(), focus-without-user-activation=()"
 		Cross-Origin-Opener-Policy "same-origin"
 		Cross-Origin-Resource-Policy "same-origin"
 		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://upload.wikimedia.org https://thumb.wikimedia.org https://media.tenor.com https://media1.tenor.com https://c.tenor.com; media-src 'self' data: blob:; connect-src 'self' ws: wss: https://commons.wikimedia.org; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"

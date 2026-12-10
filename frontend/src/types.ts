@@ -124,6 +124,19 @@ export interface DecryptedStickerData {
   animated: boolean;
 }
 
+export interface CallHistoryEventData {
+  version?: number;
+  call_id: string;
+  caller_id: string;
+  callee_id: string;
+  outcome: 'completed' | 'missed' | 'rejected' | 'cancelled' | 'failed';
+  reason?: string;
+  duration_seconds: number;
+  started_at?: string;
+  answered_at?: string | null;
+  ended_at?: string;
+}
+
 export interface ChatMessage {
   id: string;
   seq_id?: number;
@@ -133,7 +146,7 @@ export interface ChatMessage {
   sender_name: string;
   sender_avatar: string;
   content: string;
-  message_type?: 'text' | 'image' | 'voice' | 'gif' | 'sticker';
+  message_type?: 'text' | 'image' | 'voice' | 'gif' | 'sticker' | 'call_event';
   attachment_mime?: string | null;
   reply_to_id?: string | null;
   delivered_at?: string | null;
@@ -148,6 +161,7 @@ export interface ChatMessage {
   decrypted_voice?: DecryptedVoiceData;
   decrypted_gif?: DecryptedGifData;
   decrypted_sticker?: DecryptedStickerData;
+  call_event_data?: CallHistoryEventData;
   is_encrypted?: boolean;
   decryption_failed?: boolean;
   protocol_version?: 1 | 2;
@@ -238,4 +252,138 @@ export type WsIncomingEvent =
   | {
       type: 'error';
       message: string;
+    }
+  | CallSignalingEvent;
+
+export interface CallParticipantInfo {
+  id: string;
+  display_name: string;
+  avatar: string;
+}
+
+export interface CallSessionInfo {
+  call_id: string;
+  room_id: string;
+  state: 'ringing' | 'active' | 'ended';
+  caller: CallParticipantInfo;
+  callee: CallParticipantInfo;
+  screen_sharing_user_id?: string | null;
+  screen_share_viewer_paused?: boolean;
+  created_at?: string;
+  answered_at?: string | null;
+}
+
+export type CallSignalingEvent =
+  | {
+      type: 'call_ringing';
+      call: CallSessionInfo;
+    }
+  | {
+      type: 'call_incoming';
+      call: CallSessionInfo;
+    }
+  | {
+      type: 'call_accepted';
+      call_id: string;
+      room_id: string;
+      call?: CallSessionInfo;
+    }
+  | {
+      type: 'call_answered_elsewhere';
+      call_id: string;
+      room_id: string;
+    }
+  | {
+      type: 'call_busy';
+      room_id: string;
+      reason: 'caller_busy' | 'callee_busy';
+    }
+  | {
+      type: 'call_offer';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      sdp: { type: 'offer'; sdp: string };
+      screen_share?: boolean;
+      renegotiate?: boolean;
+    }
+  | {
+      type: 'call_answer';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      sdp: { type: 'answer'; sdp: string };
+      screen_share?: boolean;
+      renegotiate?: boolean;
+    }
+  | {
+      type: 'call_ice';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      candidate: RTCIceCandidateInit;
+    }
+  | {
+      type: 'call_screen_state';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      owner_user_id?: string | null;
+      sharing: boolean;
+    }
+  | {
+      type: 'call_screen_state_rejected';
+      call_id: string;
+      room_id: string;
+      action: 'start' | 'stop';
+      reason: 'already_active' | 'not_owner';
+      owner_user_id?: string | null;
+      message?: string;
+    }
+  | {
+      type: 'call_screen_pause_state';
+      call_id: string;
+      room_id: string;
+      from_user_id: string;
+      owner_user_id?: string | null;
+      paused: boolean;
+    }
+  | {
+      type: 'call_ended';
+      call_id: string;
+      room_id?: string;
+      reason: string;
+      ended_by?: string;
+      history_message?: ChatMessage;
     };
+
+export type CallUiStatus =
+  | 'idle'
+  | 'outgoing_ringing'
+  | 'incoming_ringing'
+  | 'connecting'
+  | 'active'
+  | 'reconnecting';
+
+export interface ActiveCallUiState {
+  status: CallUiStatus;
+  callId: string | null;
+  roomId: string | null;
+  direction: 'outgoing' | 'incoming' | null;
+  peer: CallParticipantInfo | null;
+  muted: boolean;
+  speakerOn: boolean;
+  audioRoute: 'earpiece' | 'speaker' | 'headset';
+  localScreenSharing: boolean;
+  localScreenAudioAvailable: boolean;
+  localScreenAudioMuted: boolean;
+  remoteScreenSharing: boolean;
+  screenShareOwnerId: string | null;
+  remoteScreenPaused: boolean;
+  peerViewingPaused: boolean;
+  durationSeconds: number;
+  minimized: boolean;
+  error: string | null;
+  notice: string | null;
+  turnConfigured: boolean;
+}

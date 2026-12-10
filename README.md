@@ -1,7 +1,7 @@
 # HorizonChat
 
-[![Latest Release](https://img.shields.io/badge/release-v1.3-7c3aed?style=flat-square)](https://github.com/evnthorizon-hub/HorizonChat/releases/tag/v1.3)
-[![Android](https://img.shields.io/badge/Android-API%2024%2B%20(Target%2036)-3ddc84?style=flat-square&logo=android&logoColor=white)](https://github.com/evnthorizon-hub/HorizonChat/releases/download/v1.3/HorizonChat-v1.3-oci-release.apk)
+[![Latest Release](https://img.shields.io/badge/release-v1.0.0-7c3aed?style=flat-square)](https://github.com/evnthorizon-hub/HorizonChat/releases/tag/v1.0.0)
+[![Android](https://img.shields.io/badge/Android-API%2024%2B%20(Target%2036)-3ddc84?style=flat-square&logo=android&logoColor=white)](https://github.com/evnthorizon-hub/HorizonChat/releases/download/v1.0.0/HorizonChat-v1.0.0-release.apk)
 [![E2EE](https://img.shields.io/badge/E2EE-X3DH%20%2B%20Double%20Ratchet-6366f1?style=flat-square)](#security-and-e2ee)
 [![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%7C%20TypeScript%20%7C%20Capacitor%208-38bdf8?style=flat-square)](#technology-stack)
 [![Backend](https://img.shields.io/badge/Backend-FastAPI%20%7C%20SQLite%20WAL-10b981?style=flat-square)](#technology-stack)
@@ -53,6 +53,7 @@ It is designed for private, invite-only conversations without accounts, phone nu
 - **Web & Android Navigation:** Browser History API Back/Forward navigation (`/?room=<id>`), per-room unsent draft persistence, Home navigation, and native Android hardware Back button handling (`@capacitor/app`).
 - **Responsive Mobile & Desktop UI:** Single-pane mobile layout (chat list vs. active conversation) down to 320px viewports, viewport-bounded native `<dialog>` modals and `[popover]` menus, and a full split-pane desktop layout.
 - **Content-Free Offline Notifications:** Optional Firebase Cloud Messaging (FCM HTTP v1) for Android and VAPID Web Push (`RFC 8030 / 8292 / 8291`) for browsers/PWAs sending generic `"New message"` alerts with zero message content.
+- **1-to-1 Voice Calling, In-Call Screen Sharing & Call History:** WebRTC DTLS-SRTP voice calls with authenticated signaling, native Android `MediaProjection` screen sharing with single-owner enforcement and zero-backlog viewer Pause/Resume synchronization, and persistent deduplicated call-history entries inside chat timelines.
 
 ---
 
@@ -60,26 +61,26 @@ It is designed for private, invite-only conversations without accounts, phone nu
 
 | Field | Value |
 | :--- | :--- |
-| **Latest Version** | **v1.3** (`versionCode: 4`) |
-| **Release Page** | https://github.com/evnthorizon-hub/HorizonChat/releases/tag/v1.3 |
-| **Android APK Direct Download** | https://github.com/evnthorizon-hub/HorizonChat/releases/download/v1.3/HorizonChat-v1.3-oci-release.apk |
+| **Latest Version** | **v1.0.0** (`versionCode: 8`) |
+| **Release Page** | https://github.com/evnthorizon-hub/HorizonChat/releases/tag/v1.0.0 |
+| **Android APK Direct Download** | https://github.com/evnthorizon-hub/HorizonChat/releases/download/v1.0.0/HorizonChat-v1.0.0-release.apk |
 | **Package ID** | `com.horizonchat.app` |
 | **Android Compatibility** | Android 7.0+ (`minSdkVersion 24`, `targetSdkVersion 36`) |
-| **APK Signing** | Signed release APK (APK Signature Scheme v2 & v3) |
-| **APK SHA-256** | `B4CE3A9796168C3AB5E532B7D813CE1CAD04A48CC256CBCC44F6DBD4E7A04CF1` |
+| **APK Signing** | Signed release APK (APK Signature Scheme v2 & v3, cert SHA-256 `786acd5892f1b9d74d3ec9e7c08344100b5b72bf63f1079d96e0df62274f4863`) |
+| **APK SHA-256** | `3812E79F206D348D93F6616A8D3FA7E5BAC6C8D1584ED7942956A699A725FA48` |
 
 ### Verifying the Downloaded APK Checksum
 
 - **Windows (PowerShell):**
   ```powershell
-  Get-FileHash -Algorithm SHA256 .\HorizonChat-v1.3-oci-release.apk
+  Get-FileHash -Algorithm SHA256 .\HorizonChat-v1.0.0-release.apk
   ```
 - **Linux / macOS:**
   ```bash
-  sha256sum HorizonChat-v1.3-oci-release.apk
+  sha256sum HorizonChat-v1.0.0-release.apk
   ```
 
-Compare the output against `B4CE3A9796168C3AB5E532B7D813CE1CAD04A48CC256CBCC44F6DBD4E7A04CF1` before installing.
+Compare the output against `3812E79F206D348D93F6616A8D3FA7E5BAC6C8D1584ED7942956A699A725FA48` before installing.
 
 > **Note:** APK binaries are published exclusively as GitHub Release assets and are ignored by Git (`*.apk`, `releases/`).
 
