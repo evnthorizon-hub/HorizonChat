@@ -375,6 +375,8 @@ export interface ActiveCallUiState {
   speakerOn: boolean;
   audioRoute: 'earpiece' | 'speaker' | 'headset';
   localScreenSharing: boolean;
+  localScreenAudioAvailable: boolean;
+  localScreenAudioMuted: boolean;
   remoteScreenSharing: boolean;
   screenShareOwnerId: string | null;
   remoteScreenPaused: boolean;

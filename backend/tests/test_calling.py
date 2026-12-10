@@ -110,7 +110,7 @@ def test_ice_servers_ephemeral_turn_hmac_and_health_capabilities(tmp_path):
         health = client.get("/api/health")
         assert health.status_code == 200
         assert health.json()["calling_enabled"] is True
-        assert "camera=()" in health.headers.get("Permissions-Policy", "")
+        assert "camera=(self)" in health.headers.get("Permissions-Policy", "")
         assert "display-capture=(self)" in health.headers.get("Permissions-Policy", "")
 
         _, tok = _create_user(client, "Alice-ICE")

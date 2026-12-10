@@ -119,6 +119,7 @@ MAX_MULTI_DEVICE_WS_FRAME_CHARS = 48_000
 MAX_ENCRYPTED_TEXT_CHARS = 12_000
 MAX_MULTI_DEVICE_ENCRYPTED_TEXT_CHARS = 40_000
 MAX_SOCKETS_PER_USER_ROOM = 10
+WS_SEND_TIMEOUT_SECONDS = 3.0
 MAX_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB max raw image size
 MAX_ENCRYPTED_IMAGE_CHARS = 3_900_000  # Base64 E2EE envelope cap for 2 MB image
 
@@ -1918,7 +1919,9 @@ class ConnectionManager:
             _, ws_did = self.ws_devices.get(ws, (user_id, 1))
             if ws_did == target_did:
                 try:
-                    await ws.send_json(payload)
+                    await asyncio.wait_for(
+                        ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SECONDS
+                    )
                     return True
                 except Exception:
                     stale_user_ws.append(ws)
@@ -1933,7 +1936,9 @@ class ConnectionManager:
                     _, ws_did = self.ws_devices.get(ws, (uid, 1))
                     if ws_did == target_did:
                         try:
-                            await ws.send_json(payload)
+                            await asyncio.wait_for(
+                                ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SECONDS
+                            )
                             delivered = True
                             break
                         except Exception:
@@ -2019,7 +2024,9 @@ class ConnectionManager:
             if exclude_ws is not None and ws is exclude_ws:
                 continue
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(
+                    ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SECONDS
+                )
             except Exception:
                 stale.append(ws)
         for ws in stale:
@@ -2039,7 +2046,9 @@ class ConnectionManager:
             for ws, uid in list(conns):
                 if uid == user_id:
                     try:
-                        await ws.send_json(payload)
+                        await asyncio.wait_for(
+                            ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SECONDS
+                        )
                     except Exception:
                         stale.append(ws)
             for ws in stale:
@@ -2057,7 +2066,9 @@ class ConnectionManager:
                     _, ws_did = self.ws_devices.get(ws, (uid, 1))
                     if ws_did == target_did:
                         try:
-                            await ws.send_json(payload)
+                            await asyncio.wait_for(
+                                ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SECONDS
+                            )
                         except Exception:
                             stale.append(ws)
             for ws in stale:
@@ -2221,7 +2232,7 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = DEFAULT_CSP_POLICY
         response.headers["Permissions-Policy"] = (
-            "camera=(), geolocation=(), microphone=(self), display-capture=(self), payment=(), usb=(), focus-without-user-activation=()"
+            "camera=(self), geolocation=(), microphone=(self), display-capture=(self), payment=(), usb=(), focus-without-user-activation=()"
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
@@ -2266,14 +2277,29 @@ def create_app(
                         is_api=True,
                     )
 
+        def _attach_cors_if_allowed(resp: Response) -> Response:
+            if not is_api:
+                return resp
+            req_origin = request.headers.get("origin", "").strip()
+            if req_origin:
+                allowed = [o.rstrip("/") for o in get_allowed_origins()]
+                if req_origin.rstrip("/") in allowed:
+                    resp.headers["Access-Control-Allow-Origin"] = req_origin
+                    resp.headers["Access-Control-Expose-Headers"] = (
+                        "X-Horizon-Access-Key-Required"
+                    )
+            return resp
+
         content_length = request.headers.get("content-length")
         if content_length:
             try:
                 if int(content_length) > MAX_HTTP_BODY_BYTES:
                     return _apply_security_headers(
-                        JSONResponse(
-                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            content={"detail": "Request payload exceeds maximum allowed size."},
+                        _attach_cors_if_allowed(
+                            JSONResponse(
+                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                content={"detail": "Request payload exceeds maximum allowed size."},
+                            )
                         ),
                         is_api=is_api,
                     )
@@ -2290,9 +2316,11 @@ def create_app(
                 exc.__class__.__name__,
             )
             return _apply_security_headers(
-                JSONResponse(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    content={"detail": "Internal server error."},
+                _attach_cors_if_allowed(
+                    JSONResponse(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        content={"detail": "Internal server error."},
+                    )
                 ),
                 is_api=is_api,
             )

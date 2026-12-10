@@ -4,8 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
@@ -27,6 +25,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.WindowManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -171,6 +170,11 @@ public class HorizonCallPlugin extends Plugin {
             );
         }
 
+        baseHeaders.put("Access-Control-Allow-Origin", "https://localhost");
+        baseHeaders.put(
+            "Access-Control-Expose-Headers",
+            "X-Frame-Seq, X-Frame-Width, X-Frame-Height, X-Frame-Ts, X-Capture-Fps"
+        );
         baseHeaders.put("X-Frame-Seq", String.valueOf(frame.seq));
         baseHeaders.put("X-Frame-Width", String.valueOf(frame.width));
         baseHeaders.put("X-Frame-Height", String.valueOf(frame.height));
@@ -195,6 +199,8 @@ public class HorizonCallPlugin extends Plugin {
     private final Object captureLock = new Object();
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
     private HandlerThread captureThread;
@@ -213,13 +219,12 @@ public class HorizonCallPlugin extends Plugin {
     private volatile int activeDensityDpi = 320;
     private volatile int activeCaptureWidth = 540;
     private volatile int activeCaptureHeight = 960;
-    // Reusable capture bitmaps owned by capture thread to eliminate per-frame heap churn
-    private Bitmap reusablePaddedBitmap = null;
-    private Bitmap reusableCropBitmap = null;
-    private Canvas reusableCropCanvas = null;
-    private final Paint reusableCropPaint = new Paint();
-    private final Rect reusableSrcRect = new Rect();
-    private final Rect reusableDstRect = new Rect();
+    private volatile boolean loggedFirstFrame = false;
+    // Reusable capture bitmap & tight row-packed pixel buffer owned by capture thread
+    // to eliminate per-frame heap churn and safely handle GPU rowStride padding on all devices.
+    private Bitmap reusableCaptureBitmap = null;
+    private byte[] reusableTightPixels = null;
+    private ByteBuffer reusableTightBuffer = null;
 
     private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
         JSObject payload = new JSObject();
@@ -444,13 +449,26 @@ public class HorizonCallPlugin extends Plugin {
         int rawH = Math.max(metrics.heightPixels, 640);
         int densityDpi = Math.max(metrics.densityDpi, 160);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowManager wm = (WindowManager) activity.getSystemService(Context.WINDOW_SERVICE);
-            if (wm != null) {
-                Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+        WindowManager wm = (WindowManager) activity.getSystemService(Context.WINDOW_SERVICE);
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Use getMaximumWindowMetrics() so full physical display orientation is
+                // reported accurately even when the HorizonChat activity is backgrounded.
+                Rect bounds = wm.getMaximumWindowMetrics().getBounds();
                 if (bounds.width() > 0 && bounds.height() > 0) {
                     rawW = bounds.width();
                     rawH = bounds.height();
+                }
+            } else {
+                Display defaultDisplay = wm.getDefaultDisplay();
+                if (defaultDisplay != null) {
+                    DisplayMetrics realMetrics = new DisplayMetrics();
+                    defaultDisplay.getRealMetrics(realMetrics);
+                    if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                        rawW = realMetrics.widthPixels;
+                        rawH = realMetrics.heightPixels;
+                        densityDpi = Math.max(realMetrics.densityDpi, 160);
+                    }
                 }
             }
         }
@@ -458,20 +476,13 @@ public class HorizonCallPlugin extends Plugin {
     }
 
     private void recycleCaptureBitmaps() {
-        Bitmap padded = reusablePaddedBitmap;
-        Bitmap cropped = reusableCropBitmap;
-        reusablePaddedBitmap = null;
-        reusableCropBitmap = null;
-        reusableCropCanvas = null;
-        if (cropped != null && !cropped.isRecycled()) {
+        Bitmap capture = reusableCaptureBitmap;
+        reusableCaptureBitmap = null;
+        reusableTightPixels = null;
+        reusableTightBuffer = null;
+        if (capture != null && !capture.isRecycled()) {
             try {
-                cropped.recycle();
-            } catch (Exception ignored) {
-            }
-        }
-        if (padded != null && !padded.isRecycled()) {
-            try {
-                padded.recycle();
+                capture.recycle();
             } catch (Exception ignored) {
             }
         }
@@ -481,8 +492,6 @@ public class HorizonCallPlugin extends Plugin {
         // 3 buffer slots prevent SurfaceFlinger stalls while acquireLatestImage() always drops stale frames
         ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
         final ExposedByteArrayOutputStream jpegBuffer = new ExposedByteArrayOutputStream(96 * 1024);
-        reusableCropPaint.setFilterBitmap(false);
-        reusableCropPaint.setDither(false);
 
         reader.setOnImageAvailableListener(imgReader -> {
             if (!screenShareActive.get()) {
@@ -491,7 +500,6 @@ public class HorizonCallPlugin extends Plugin {
             Image image = null;
             int imgWidth;
             int imgHeight;
-            int paddedWidth;
             long nowElapsedMs = SystemClock.elapsedRealtime();
             long minIntervalMs = Math.max(16L, (1000L / Math.max(10, adaptiveFps)) - 1L);
 
@@ -520,69 +528,90 @@ public class HorizonCallPlugin extends Plugin {
                 int rowStride = planes[0].getRowStride();
                 imgWidth = image.getWidth();
                 imgHeight = image.getHeight();
-                if (buffer == null || pixelStride <= 0 || imgWidth <= 0 || imgHeight <= 0) {
+                if (buffer == null || pixelStride < 4 || imgWidth <= 0 || imgHeight <= 0) {
                     return;
                 }
-                int rowPadding = Math.max(0, rowStride - pixelStride * imgWidth);
-                paddedWidth = imgWidth + (rowPadding / pixelStride);
-                long requiredBytes = (long) paddedWidth * (long) imgHeight * 4L;
+                int tightRowBytes = imgWidth * 4;
+                int srcRowBytes = imgWidth * pixelStride;
+                if (rowStride < srcRowBytes) {
+                    rowStride = srcRowBytes;
+                }
+                // Note: Android ImageReader's Plane[0] ByteBuffer often omits trailing rowPadding
+                // on the final row (height - 1). Validate against the true minimum span so GPU
+                // row-stride alignment (e.g. 540px aligned to 576px) never drops frames.
+                long minRequiredBytes = (long) (imgHeight - 1) * (long) rowStride + (long) srcRowBytes;
                 buffer.rewind();
-                if (buffer.remaining() < requiredBytes) {
+                if (buffer.remaining() < minRequiredBytes) {
+                    Log.w(
+                        TAG,
+                        "Skipping short ImageReader buffer: remaining="
+                            + buffer.remaining()
+                            + " minRequired="
+                            + minRequiredBytes
+                            + " dims="
+                            + imgWidth
+                            + "x"
+                            + imgHeight
+                            + " rowStride="
+                            + rowStride
+                            + " pixelStride="
+                            + pixelStride
+                    );
                     return;
                 }
 
-                // Reuse padded & cropped Bitmaps across frames (zero per-frame 2-4 MB heap allocations)
                 if (
-                    reusablePaddedBitmap == null
-                        || reusablePaddedBitmap.isRecycled()
-                        || reusablePaddedBitmap.getWidth() != paddedWidth
-                        || reusablePaddedBitmap.getHeight() != imgHeight
+                    reusableCaptureBitmap == null
+                        || reusableCaptureBitmap.isRecycled()
+                        || reusableCaptureBitmap.getWidth() != imgWidth
+                        || reusableCaptureBitmap.getHeight() != imgHeight
                 ) {
                     recycleCaptureBitmaps();
-                    reusablePaddedBitmap = Bitmap.createBitmap(
-                        paddedWidth,
+                    reusableCaptureBitmap = Bitmap.createBitmap(
+                        imgWidth,
                         imgHeight,
                         Bitmap.Config.ARGB_8888
                     );
                 }
 
-                reusablePaddedBitmap.copyPixelsFromBuffer(buffer);
+                if (pixelStride == 4 && rowStride == tightRowBytes) {
+                    reusableCaptureBitmap.copyPixelsFromBuffer(buffer);
+                } else {
+                    int totalTightBytes = tightRowBytes * imgHeight;
+                    if (reusableTightPixels == null || reusableTightPixels.length != totalTightBytes) {
+                        reusableTightPixels = new byte[totalTightBytes];
+                        reusableTightBuffer = ByteBuffer.wrap(reusableTightPixels);
+                    }
+                    if (pixelStride == 4) {
+                        for (int y = 0; y < imgHeight; y++) {
+                            buffer.position(y * rowStride);
+                            buffer.get(reusableTightPixels, y * tightRowBytes, tightRowBytes);
+                        }
+                    } else {
+                        for (int y = 0; y < imgHeight; y++) {
+                            int rowOffset = y * rowStride;
+                            int dstRowOffset = y * tightRowBytes;
+                            for (int x = 0; x < imgWidth; x++) {
+                                int srcIdx = rowOffset + x * pixelStride;
+                                int dstIdx = dstRowOffset + x * 4;
+                                reusableTightPixels[dstIdx] = buffer.get(srcIdx);
+                                reusableTightPixels[dstIdx + 1] = buffer.get(srcIdx + 1);
+                                reusableTightPixels[dstIdx + 2] = buffer.get(srcIdx + 2);
+                                reusableTightPixels[dstIdx + 3] = buffer.get(srcIdx + 3);
+                            }
+                        }
+                    }
+                    reusableTightBuffer.rewind();
+                    reusableCaptureBitmap.copyPixelsFromBuffer(reusableTightBuffer);
+                }
+
                 // Release ImageReader surface slot immediately BEFORE CPU JPEG compression
                 image.close();
                 image = null;
 
                 long encodeStartMs = SystemClock.elapsedRealtime();
-                Bitmap encodeTarget = reusablePaddedBitmap;
-                if (paddedWidth != imgWidth) {
-                    if (
-                        reusableCropBitmap == null
-                            || reusableCropBitmap.isRecycled()
-                            || reusableCropBitmap.getWidth() != imgWidth
-                            || reusableCropBitmap.getHeight() != imgHeight
-                    ) {
-                        if (reusableCropBitmap != null && !reusableCropBitmap.isRecycled()) {
-                            reusableCropBitmap.recycle();
-                        }
-                        reusableCropBitmap = Bitmap.createBitmap(
-                            imgWidth,
-                            imgHeight,
-                            Bitmap.Config.ARGB_8888
-                        );
-                        reusableCropCanvas = new Canvas(reusableCropBitmap);
-                    }
-                    reusableSrcRect.set(0, 0, imgWidth, imgHeight);
-                    reusableDstRect.set(0, 0, imgWidth, imgHeight);
-                    reusableCropCanvas.drawBitmap(
-                        reusablePaddedBitmap,
-                        reusableSrcRect,
-                        reusableDstRect,
-                        reusableCropPaint
-                    );
-                    encodeTarget = reusableCropBitmap;
-                }
-
                 jpegBuffer.reset();
-                encodeTarget.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality, jpegBuffer);
+                reusableCaptureBitmap.compress(Bitmap.CompressFormat.JPEG, adaptiveQuality, jpegBuffer);
                 byte[] jpegCopy = jpegBuffer.copyExact();
                 long encodeMs = SystemClock.elapsedRealtime() - encodeStartMs;
 
@@ -624,6 +653,22 @@ public class HorizonCallPlugin extends Plugin {
                         adaptiveFps
                     )
                 );
+                if (!loggedFirstFrame) {
+                    loggedFirstFrame = true;
+                    Log.i(
+                        TAG,
+                        "First MediaProjection frame encoded: "
+                            + imgWidth
+                            + "x"
+                            + imgHeight
+                            + " rowStride="
+                            + rowStride
+                            + " pixelStride="
+                            + pixelStride
+                            + " jpegBytes="
+                            + jpegCopy.length
+                    );
+                }
             } catch (Exception frameEx) {
                 Log.w(TAG, "Frame capture skipped: " + frameEx.getMessage());
             } finally {
@@ -771,11 +816,46 @@ public class HorizonCallPlugin extends Plugin {
                 return;
             }
 
+            // Register DisplayListener so portrait <-> landscape rotations resize the
+            // VirtualDisplay dynamically on ALL Android versions (API 29–36), not only API 34+.
+            DisplayManager dm = (DisplayManager) getContext().getSystemService(Context.DISPLAY_SERVICE);
+            DisplayManager.DisplayListener dispListener = null;
+            if (dm != null) {
+                dispListener = new DisplayManager.DisplayListener() {
+                    @Override
+                    public void onDisplayAdded(int displayId) {
+                    }
+
+                    @Override
+                    public void onDisplayRemoved(int displayId) {
+                    }
+
+                    @Override
+                    public void onDisplayChanged(int displayId) {
+                        if (displayId != Display.DEFAULT_DISPLAY || !screenShareActive.get()) {
+                            return;
+                        }
+                        Activity act = getActivity();
+                        if (act != null) {
+                            int[] updated = resolveDisplayDimensions(act);
+                            handleProjectionResize(updated[0], updated[1]);
+                        }
+                    }
+                };
+                try {
+                    dm.registerDisplayListener(dispListener, handler);
+                } catch (Exception ignored) {
+                    dispListener = null;
+                }
+            }
+
             String streamToken = UUID.randomUUID().toString();
             synchronized (captureLock) {
                 captureThread = thread;
                 captureHandler = handler;
                 projectionCallback = cb;
+                displayManager = dm;
+                displayListener = dispListener;
                 mediaProjection = projection;
                 imageReader = reader;
                 virtualDisplay = display;
@@ -783,6 +863,7 @@ public class HorizonCallPlugin extends Plugin {
                 activeCaptureWidth = captureW;
                 activeCaptureHeight = captureH;
                 lastFrameSentElapsedMs = 0L;
+                loggedFirstFrame = false;
                 activeStreamToken = streamToken;
                 latestEncodedFrame.set(null);
                 binaryStreamActive.set(true);
@@ -835,6 +916,8 @@ public class HorizonCallPlugin extends Plugin {
         ImageReader readerToClose;
         MediaProjection projToStop;
         MediaProjection.Callback cbToUnregister;
+        DisplayManager dmToUnregister;
+        DisplayManager.DisplayListener dispListenerToUnregister;
         HandlerThread threadToQuit;
         Handler handlerToClean;
 
@@ -843,14 +926,25 @@ public class HorizonCallPlugin extends Plugin {
             readerToClose = imageReader;
             projToStop = mediaProjection;
             cbToUnregister = projectionCallback;
+            dmToUnregister = displayManager;
+            dispListenerToUnregister = displayListener;
             threadToQuit = captureThread;
             handlerToClean = captureHandler;
             virtualDisplay = null;
             imageReader = null;
             mediaProjection = null;
             projectionCallback = null;
+            displayManager = null;
+            displayListener = null;
             captureThread = null;
             captureHandler = null;
+        }
+
+        if (dmToUnregister != null && dispListenerToUnregister != null) {
+            try {
+                dmToUnregister.unregisterDisplayListener(dispListenerToUnregister);
+            } catch (Exception ignored) {
+            }
         }
 
         if (dispToRelease != null) {

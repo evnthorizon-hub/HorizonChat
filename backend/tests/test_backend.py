@@ -816,7 +816,7 @@ def test_phase5_security_headers_cors_and_body_limits(client: TestClient, monkey
     assert "frame-ancestors 'none'" in res.headers.get("Content-Security-Policy", "")
     assert "object-src 'none'" in res.headers.get("Content-Security-Policy", "")
     assert "base-uri 'none'" in res.headers.get("Content-Security-Policy", "")
-    assert "camera=()" in res.headers.get("Permissions-Policy", "")
+    assert "camera=(self)" in res.headers.get("Permissions-Policy", "")
     assert res.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
     assert res.headers.get("Cross-Origin-Resource-Policy") == "same-origin"
     assert "max-age=31536000" in res.headers.get("Strict-Transport-Security", "")
@@ -3288,6 +3288,78 @@ def test_expanded_avatar_presets_and_wikimedia_csp_headers(client: TestClient):
     assert "tenor.googleapis.com" not in csp
     assert "https://commons.wikimedia.org" in csp
     assert "https://upload.wikimedia.org" in csp
+
+
+def test_middleware_error_responses_preserve_cors_and_ws_send_times_out_stale_socket(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import backend.main as main_mod
+
+    db_file = str(tmp_path / "cors_ws_timeout.db")
+    app = create_app(db_path=db_file)
+    with TestClient(app) as tc:
+        # 413 from security_headers_middleware must retain Access-Control-Allow-Origin
+        # for allowed Capacitor origin https://localhost so WebView surfaces HTTP 413
+        # instead of masking it as 'Failed to fetch'.
+        res_413 = tc.post(
+            "/api/rooms",
+            headers={
+                "Origin": "https://localhost",
+                "Content-Length": str(main_mod.MAX_HTTP_BODY_BYTES + 1024),
+            },
+            content=b"{}",
+        )
+        assert res_413.status_code == 413
+        assert res_413.headers.get("access-control-allow-origin") == "https://localhost"
+
+        # Disallowed origin must NOT receive Access-Control-Allow-Origin on 413
+        res_413_bad = tc.post(
+            "/api/rooms",
+            headers={
+                "Origin": "https://evil.example.test",
+                "Content-Length": str(main_mod.MAX_HTTP_BODY_BYTES + 1024),
+            },
+            content=b"{}",
+        )
+        assert res_413_bad.status_code == 403
+        assert "access-control-allow-origin" not in res_413_bad.headers
+
+    # Stale/hung WebSocket must be timed out and evicted without stalling broadcast_to_room / send_to_user
+    monkeypatch.setattr(main_mod, "WS_SEND_TIMEOUT_SECONDS", 0.05)
+
+    class HungWebSocket:
+        async def send_json(self, payload):
+            await asyncio.sleep(5.0)
+
+    class HealthyWebSocket:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+    async def _run_ws_timeout_check():
+        mgr = main_mod.ConnectionManager()
+        hung = HungWebSocket()
+        healthy = HealthyWebSocket()
+        mgr.room_connections["room-1"].append((hung, "u1"))
+        mgr.room_connections["room-1"].append((healthy, "u2"))
+        mgr.ws_devices[hung] = ("u1", 1)
+        mgr.ws_devices[healthy] = ("u2", 1)
+
+        await mgr.broadcast_to_room("room-1", {"type": "peer_joined"})
+        assert healthy.sent == [{"type": "peer_joined"}]
+        assert all(ws is not hung for ws, _ in mgr.room_connections.get("room-1", []))
+
+        hung2 = HungWebSocket()
+        mgr.room_connections["room-2"].append((hung2, "u1"))
+        mgr.ws_devices[hung2] = ("u1", 1)
+        await mgr.send_to_user("u1", {"type": "conversation_deleted"})
+        assert "room-2" not in mgr.room_connections
+
+    asyncio.run(_run_ws_timeout_check())
+
 
 
 

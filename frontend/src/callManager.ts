@@ -28,15 +28,19 @@ const DEFAULT_FALLBACK_ICE_SERVERS: RTCIceServer[] = [
 const RECONNECT_GRACE_MS = 18_000;
 const RING_TIMEOUT_MS = 46_000;
 const AUDIO_MAX_BITRATE_BPS = 48_000;
+const AUDIO_WITH_SCREEN_MAX_BITRATE_BPS = 96_000;
 const SCREEN_VIDEO_MAX_BITRATE_BPS = 1_200_000;
 const SCREEN_VIDEO_MAX_FRAMERATE = 30;
 const AUDIO_JITTER_BUFFER_TARGET_MS = 40;
 
 /**
- * Optimize Opus SDP parameters for low-latency, loss-resilient mono voice under
+ * Optimize Opus SDP parameters for low-latency, loss-resilient audio under
  * simultaneous screen-share load without altering DTLS fingerprints or m-lines.
  */
-export function tuneSdpForVoicePriority(sdp: string): string {
+export function tuneSdpForVoicePriority(
+  sdp: string,
+  options?: { includeScreenAudio?: boolean }
+): string {
   if (!sdp) return sdp;
   const lineSep = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(/\r?\n/);
@@ -62,12 +66,13 @@ export function tuneSdpForVoicePriority(sdp: string): string {
     return sdp;
   }
 
+  const includeScreenAudio = Boolean(options?.includeScreenAudio);
   const desiredParams: Record<string, string> = {
     minptime: '10',
     useinbandfec: '1',
-    stereo: '0',
-    'sprop-stereo': '0',
-    maxaveragebitrate: '40000',
+    stereo: includeScreenAudio ? '1' : '0',
+    'sprop-stereo': includeScreenAudio ? '1' : '0',
+    maxaveragebitrate: includeScreenAudio ? '96000' : '40000',
     maxplaybackrate: '48000',
   };
 
@@ -129,6 +134,8 @@ export function createInitialCallState(): ActiveCallUiState {
     speakerOn: false,
     audioRoute: 'earpiece',
     localScreenSharing: false,
+    localScreenAudioAvailable: false,
+    localScreenAudioMuted: false,
     remoteScreenSharing: false,
     screenShareOwnerId: null,
     remoteScreenPaused: false,
@@ -215,6 +222,14 @@ export class HorizonWebRtcCallController {
   private pc: RTCPeerConnection | null = null;
   private localAudioStream: MediaStream | null = null;
   private localAudioTrack: MediaStreamTrack | null = null;
+  private localAudioSender: RTCRtpSender | null = null;
+  private screenAudioCtx: AudioContext | null = null;
+  private screenAudioMicGain: GainNode | null = null;
+  private screenAudioSysGain: GainNode | null = null;
+  private screenAudioMixedTrack: MediaStreamTrack | null = null;
+  private screenAudioSourceTrack: MediaStreamTrack | null = null;
+  private screenAudioEndedHandler: (() => void) | null = null;
+  private postAnswerFrameTimer: number | null = null;
   private remoteAudioStream: MediaStream | null = null;
   private remoteScreenStream: MediaStream | null = null;
   private remoteVideoTrack: MediaStreamTrack | null = null;
@@ -302,7 +317,10 @@ export class HorizonWebRtcCallController {
     return stream;
   }
 
-  private async applyAudioSenderPriority(sender: RTCRtpSender): Promise<void> {
+  private async applyAudioSenderPriority(
+    sender: RTCRtpSender,
+    includeScreenAudio = false
+  ): Promise<void> {
     if (
       !sender ||
       typeof sender.getParameters !== 'function' ||
@@ -320,10 +338,170 @@ export class HorizonWebRtcCallController {
       };
       enc.priority = 'high';
       enc.networkPriority = 'high';
-      enc.maxBitrate = AUDIO_MAX_BITRATE_BPS;
+      enc.maxBitrate = includeScreenAudio
+        ? AUDIO_WITH_SCREEN_MAX_BITRATE_BPS
+        : AUDIO_MAX_BITRATE_BPS;
       await sender.setParameters(params);
     } catch {
       // Some WebViews restrict networkPriority/maxBitrate on audio senders
+    }
+  }
+
+  private async attachScreenShareAudio(
+    screenAudioTrack: MediaStreamTrack
+  ): Promise<boolean> {
+    if (
+      !this.pc ||
+      !this.localAudioSender ||
+      typeof this.localAudioSender.replaceTrack !== 'function' ||
+      !this.localAudioTrack ||
+      screenAudioTrack.readyState !== 'live'
+    ) {
+      return false;
+    }
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext
+        : undefined;
+    if (!AudioCtx) {
+      return false;
+    }
+
+    await this.detachScreenShareAudio();
+
+    let audioCtx: AudioContext | null = null;
+    try {
+      audioCtx = new AudioCtx();
+      if (typeof audioCtx.createMediaStreamDestination !== 'function') {
+        await audioCtx.close().catch(() => {});
+        return false;
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch(() => {});
+      }
+
+      // Keep raw mic track live while mixed so muting mic via micGain never stalls
+      // the AudioContext graph or silences the shared video's audio.
+      this.localAudioTrack.enabled = true;
+
+      const dest = audioCtx.createMediaStreamDestination();
+      const micSource = audioCtx.createMediaStreamSource(
+        new MediaStream([this.localAudioTrack])
+      );
+      const micGain = audioCtx.createGain();
+      micGain.gain.value = this.state.muted ? 0 : 1;
+      micSource.connect(micGain);
+      micGain.connect(dest);
+
+      const sysSource = audioCtx.createMediaStreamSource(
+        new MediaStream([screenAudioTrack])
+      );
+      const sysGain = audioCtx.createGain();
+      sysGain.gain.value = 0.9;
+      sysSource.connect(sysGain);
+      sysGain.connect(dest);
+
+      // Never connect dest or sysSource to audioCtx.destination — prevents local echo/duplicate audio.
+      const mixedTrack = dest.stream.getAudioTracks()[0] ?? null;
+      if (!mixedTrack) {
+        await audioCtx.close().catch(() => {});
+        return false;
+      }
+
+      await this.localAudioSender.replaceTrack(mixedTrack);
+      this.screenAudioCtx = audioCtx;
+      this.screenAudioMicGain = micGain;
+      this.screenAudioSysGain = sysGain;
+      this.screenAudioMixedTrack = mixedTrack;
+      this.screenAudioSourceTrack = screenAudioTrack;
+
+      const onEnded = () => {
+        if (this.screenAudioSourceTrack === screenAudioTrack) {
+          void this.detachScreenShareAudio().then(() => {
+            if (this.state.localScreenSharing) {
+              this.emitState({
+                localScreenAudioAvailable: false,
+                localScreenAudioMuted: false,
+              });
+            }
+          });
+        }
+      };
+      this.screenAudioEndedHandler = onEnded;
+      screenAudioTrack.addEventListener('ended', onEnded, { once: true });
+      await this.applyAudioSenderPriority(this.localAudioSender, true);
+      return true;
+    } catch {
+      if (audioCtx) {
+        await audioCtx.close().catch(() => {});
+      }
+      if (this.localAudioTrack) {
+        this.localAudioTrack.enabled = !this.state.muted;
+      }
+      return false;
+    }
+  }
+
+  private async detachScreenShareAudio(): Promise<void> {
+    const srcTrack = this.screenAudioSourceTrack;
+    const endedHandler = this.screenAudioEndedHandler;
+    const mixedTrack = this.screenAudioMixedTrack;
+    const ctx = this.screenAudioCtx;
+    const hadMixedAudio = Boolean(mixedTrack || ctx || srcTrack);
+
+    this.screenAudioSourceTrack = null;
+    this.screenAudioEndedHandler = null;
+    this.screenAudioMicGain = null;
+    this.screenAudioSysGain = null;
+    this.screenAudioMixedTrack = null;
+    this.screenAudioCtx = null;
+
+    if (srcTrack && endedHandler) {
+      try {
+        srcTrack.removeEventListener('ended', endedHandler);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hadMixedAudio) {
+      return;
+    }
+
+    if (this.localAudioTrack) {
+      this.localAudioTrack.enabled = !this.state.muted;
+    }
+
+    if (
+      this.pc &&
+      this.localAudioSender &&
+      typeof this.localAudioSender.replaceTrack === 'function' &&
+      this.localAudioTrack &&
+      this.localAudioTrack.readyState === 'live'
+    ) {
+      try {
+        await this.localAudioSender.replaceTrack(this.localAudioTrack);
+      } catch {
+        // ignore if peer connection already closed
+      }
+      await this.applyAudioSenderPriority(this.localAudioSender, false);
+    }
+
+    if (mixedTrack) {
+      try {
+        mixedTrack.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -442,6 +620,7 @@ export class HorizonWebRtcCallController {
           this.localAudioTrack,
           this.localAudioStream
         );
+        this.localAudioSender = audioSender;
         void this.applyAudioSenderPriority(audioSender);
       }
 
@@ -675,7 +854,13 @@ export class HorizonWebRtcCallController {
       if (!this.pc || !this.state.callId || gen !== this.callGeneration) return;
       const tunedOffer: RTCSessionDescriptionInit = {
         type: offer.type,
-        sdp: offer.sdp ? tuneSdpForVoicePriority(offer.sdp) : offer.sdp,
+        sdp: offer.sdp
+          ? tuneSdpForVoicePriority(offer.sdp, {
+              includeScreenAudio: Boolean(
+                this.screenAudioMixedTrack || this.state.localScreenAudioAvailable
+              ),
+            })
+          : offer.sdp,
       };
       try {
         await this.pc.setLocalDescription(tunedOffer);
@@ -1049,10 +1234,26 @@ export class HorizonWebRtcCallController {
   public toggleMute(): void {
     if (this.state.status === 'idle') return;
     const nextMuted = !this.state.muted;
-    if (this.localAudioTrack) {
+    if (this.screenAudioMicGain) {
+      this.screenAudioMicGain.gain.value = nextMuted ? 0 : 1;
+    } else if (this.localAudioTrack) {
       this.localAudioTrack.enabled = !nextMuted;
     }
     this.emitState({ muted: nextMuted });
+  }
+
+  public toggleScreenAudioMute(): void {
+    if (!this.state.localScreenSharing || !this.state.localScreenAudioAvailable) {
+      return;
+    }
+    const nextMuted = !this.state.localScreenAudioMuted;
+    if (this.screenAudioSysGain) {
+      this.screenAudioSysGain.gain.value = nextMuted ? 0 : 0.9;
+    }
+    if (this.screenAudioSourceTrack) {
+      this.screenAudioSourceTrack.enabled = !nextMuted;
+    }
+    this.emitState({ localScreenAudioMuted: nextMuted });
   }
 
   public async toggleSpeaker(): Promise<void> {
@@ -1238,6 +1439,14 @@ export class HorizonWebRtcCallController {
           return;
         }
 
+        // Mix shared tab/system audio into the single encrypted WebRTC audio track when provided
+        let screenAudioAttached = false;
+        if (captureRes.session.audioTrack) {
+          screenAudioAttached = await this.attachScreenShareAudio(
+            captureRes.session.audioTrack
+          );
+        }
+
         const startSent = this.hooks.sendSignal({
           type: 'call_screen_state',
           call_id: this.state.callId,
@@ -1254,6 +1463,8 @@ export class HorizonWebRtcCallController {
 
         this.emitState({
           localScreenSharing: true,
+          localScreenAudioAvailable: screenAudioAttached,
+          localScreenAudioMuted: false,
           screenShareOwnerId: selfId,
           notice: null,
         });
@@ -1300,6 +1511,13 @@ export class HorizonWebRtcCallController {
     this.screenSession = null;
     this.screenVideoSender = null;
 
+    if (this.postAnswerFrameTimer !== null) {
+      window.clearTimeout(this.postAnswerFrameTimer);
+      this.postAnswerFrameTimer = null;
+    }
+
+    await this.detachScreenShareAudio();
+
     if (senderToRemove && this.pc) {
       try {
         this.pc.removeTrack(senderToRemove);
@@ -1332,6 +1550,8 @@ export class HorizonWebRtcCallController {
 
     this.emitState({
       localScreenSharing: false,
+      localScreenAudioAvailable: false,
+      localScreenAudioMuted: false,
       peerViewingPaused: false,
       ...(this.state.screenShareOwnerId === selfId
         ? { screenShareOwnerId: null }
@@ -1625,7 +1845,11 @@ export class HorizonWebRtcCallController {
         if (gen !== this.callGeneration || this.pc !== pc) return;
         const tunedAnswer: RTCSessionDescriptionInit = {
           type: answer.type,
-          sdp: answer.sdp ? tuneSdpForVoicePriority(answer.sdp) : answer.sdp,
+          sdp: answer.sdp
+            ? tuneSdpForVoicePriority(answer.sdp, {
+                includeScreenAudio: Boolean(ev.screen_share),
+              })
+            : answer.sdp,
         };
         try {
           await pc.setLocalDescription(tunedAnswer);
@@ -1662,6 +1886,21 @@ export class HorizonWebRtcCallController {
           await this.pc.setRemoteDescription(ev.sdp);
           await this.flushPendingCandidates();
           this.flushPendingRenegotiation();
+          // Immediately push a live frame once renegotiation finishes so Android -> Desktop
+          // screen sharing renders right away even if the phone screen is static.
+          if (this.state.localScreenSharing && this.screenSession?.requestImmediateFrame) {
+            this.screenSession.requestImmediateFrame();
+            if (this.postAnswerFrameTimer !== null) {
+              window.clearTimeout(this.postAnswerFrameTimer);
+            }
+            const gen = this.callGeneration;
+            this.postAnswerFrameTimer = window.setTimeout(() => {
+              this.postAnswerFrameTimer = null;
+              if (gen === this.callGeneration && this.state.localScreenSharing) {
+                this.screenSession?.requestImmediateFrame?.();
+              }
+            }, 250);
+          }
         }
       } catch {
         // Ignore stale answer
@@ -1822,6 +2061,12 @@ export class HorizonWebRtcCallController {
     const sessionToStop = this.screenSession;
     this.screenSession = null;
     this.screenVideoSender = null;
+    if (this.postAnswerFrameTimer !== null) {
+      window.clearTimeout(this.postAnswerFrameTimer);
+      this.postAnswerFrameTimer = null;
+    }
+    await this.detachScreenShareAudio();
+    this.localAudioSender = null;
     if (sessionToStop) {
       await sessionToStop.stop().catch(() => {});
     }

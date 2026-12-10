@@ -297,7 +297,8 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
     });
 
     getDisplayMediaMock = vi.fn(async (constraints?: DisplayMediaStreamOptions) => {
-      expect(constraints?.audio).toBe(false);
+      expect(constraints?.video).toBeTruthy();
+      expect(constraints?.audio).toBeTruthy();
       lastScreenTrack = new MockMediaTrack('video');
       return new MockMediaStream([lastScreenTrack]);
     });

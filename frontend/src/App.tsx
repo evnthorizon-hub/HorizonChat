@@ -155,6 +155,7 @@ import {
   MediaPickerTab,
 } from './components/ComposerMediaPicker';
 import { InviteModal } from './components/InviteModal';
+import { QrScannerModal } from './components/QrScannerModal';
 import { ActiveLinkSessionView, ProfileModal } from './components/ProfileModal';
 import {
   HorizonHistoryState,
@@ -695,6 +696,7 @@ export const App: React.FC = () => {
   const [newRoomName, setNewRoomName] = useState('');
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const joinCodeInputRef = useRef<HTMLInputElement | null>(null);
   const [joiningRoom, setJoiningRoom] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -705,6 +707,7 @@ export const App: React.FC = () => {
   const messageContextPopoverId = useId();
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [qrScannerModalOpen, setQrScannerModalOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [detailsModalOpen, setDetailsModalOpen] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
@@ -1117,6 +1120,7 @@ export const App: React.FC = () => {
   const closeAllModalsStateOnly = useCallback(() => {
     setProfileModalOpen(false);
     setInviteModalOpen(false);
+    setQrScannerModalOpen(false);
     setDetailsModalOpen(false);
     setSecurityModalOpen(false);
     setPendingDeleteEveryoneMsg(null);
@@ -1138,6 +1142,7 @@ export const App: React.FC = () => {
       }
       if (modal === 'profile') setProfileModalOpen(true);
       else if (modal === 'invite') setInviteModalOpen(true);
+      else if (modal === 'qr_scanner') setQrScannerModalOpen(true);
       else if (modal === 'details') setDetailsModalOpen(true);
       else if (modal === 'security') setSecurityModalOpen(true);
       else if (modal === 'delete_everyone' && options?.deleteEveryoneMsg) {
@@ -1146,7 +1151,7 @@ export const App: React.FC = () => {
         setPendingDeleteRoom(options.deleteRoom);
       }
 
-      const isRoomScopedModal = modal !== 'profile';
+      const isRoomScopedModal = modal !== 'profile' && modal !== 'qr_scanner';
       const baseView: NavViewId =
         activeRoomIdRef.current &&
         (navStateRef.current.view === 'chat' || isRoomScopedModal)
@@ -1171,6 +1176,7 @@ export const App: React.FC = () => {
     (modal: NavModalId) => {
       if (modal === 'profile') setProfileModalOpen(false);
       else if (modal === 'invite') setInviteModalOpen(false);
+      else if (modal === 'qr_scanner') setQrScannerModalOpen(false);
       else if (modal === 'details') setDetailsModalOpen(false);
       else if (modal === 'security') setSecurityModalOpen(false);
       else if (modal === 'delete_everyone') setPendingDeleteEveryoneMsg(null);
@@ -1311,6 +1317,7 @@ export const App: React.FC = () => {
           const effectiveModal = navStateRef.current.modal;
           setProfileModalOpen(effectiveModal === 'profile');
           setInviteModalOpen(effectiveModal === 'invite' && roomExists);
+          setQrScannerModalOpen(effectiveModal === 'qr_scanner');
           setDetailsModalOpen(effectiveModal === 'details' && roomExists);
           setSecurityModalOpen(effectiveModal === 'security' && roomExists);
           if (effectiveModal !== 'delete_everyone') {
@@ -1366,7 +1373,9 @@ export const App: React.FC = () => {
           ? 'security'
           : inviteModalOpen
             ? 'invite'
-            : detailsModalOpen
+            : qrScannerModalOpen
+              ? 'qr_scanner'
+              : detailsModalOpen
               ? 'details'
               : profileModalOpen
                 ? 'profile'
@@ -1390,6 +1399,7 @@ export const App: React.FC = () => {
     mobileShowChat,
     profileModalOpen,
     inviteModalOpen,
+    qrScannerModalOpen,
     detailsModalOpen,
     securityModalOpen,
     pendingDeleteEveryoneMsg,
@@ -1442,6 +1452,10 @@ export const App: React.FC = () => {
     }
     if (inviteModalOpen) {
       closeNavModal('invite');
+      return;
+    }
+    if (qrScannerModalOpen) {
+      closeNavModal('qr_scanner');
       return;
     }
     if (detailsModalOpen) {
@@ -4340,25 +4354,48 @@ export const App: React.FC = () => {
     }
   };
 
+  const joinRoomWithCode = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.trim();
+      if (!code || joiningRoom) return;
+      setJoiningRoom(true);
+      setActionError(null);
+      try {
+        const res = await joinRoomByCode(code);
+        upsertRoom(res.room);
+        setJoinCodeInput('');
+        navigateToRoom(res.room.id);
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to join room.'
+        );
+      } finally {
+        setJoiningRoom(false);
+      }
+    },
+    [joiningRoom, upsertRoom, navigateToRoom]
+  );
+
   const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    const code = joinCodeInput.trim();
-    if (!code || joiningRoom) return;
-    setJoiningRoom(true);
-    setActionError(null);
-    try {
-      const res = await joinRoomByCode(code);
-      upsertRoom(res.room);
-      setJoinCodeInput('');
-      navigateToRoom(res.room.id);
-    } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to join room.'
-      );
-    } finally {
-      setJoiningRoom(false);
-    }
+    await joinRoomWithCode(joinCodeInput);
   };
+
+  const handleQrCodeScanned = useCallback(
+    (inviteCode: string) => {
+      closeNavModal('qr_scanner');
+      setJoinCodeInput(inviteCode);
+      void joinRoomWithCode(inviteCode);
+    },
+    [closeNavModal, joinRoomWithCode]
+  );
+
+  const handleQrManualFallback = useCallback(() => {
+    closeNavModal('qr_scanner');
+    window.setTimeout(() => {
+      joinCodeInputRef.current?.focus();
+    }, 0);
+  }, [closeNavModal]);
 
   const handleSaveProfile = async (displayName: string, avatar: string) => {
     const res = await updateProfile(displayName, avatar);
@@ -5865,6 +5902,7 @@ export const App: React.FC = () => {
                 className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-zinc-500"
               />
               <input
+                ref={joinCodeInputRef}
                 type="text"
                 name="invite_code"
                 size={1}
@@ -5881,6 +5919,18 @@ export const App: React.FC = () => {
                 className="min-h-11 w-full min-w-0 text-ellipsis rounded-xl border border-white/[0.08] bg-[#09090f] py-2 pl-8.5 pr-3 font-mono text-base tracking-normal text-white [&:not(:placeholder-shown)]:uppercase placeholder:font-sans placeholder:text-[13px] placeholder:tracking-normal placeholder:text-zinc-500 outline-none transition focus:border-violet-500 md:min-h-9.5 md:py-1.5 md:text-xs md:placeholder:text-xs"
               />
             </div>
+            <button
+              type="button"
+              disabled={joiningRoom}
+              onClick={() => openNavModal('qr_scanner')}
+              data-testid="scan-qr-btn"
+              aria-label="Scan QR Code to join room"
+              title="Scan QR Code"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-violet-500/30 bg-violet-500/15 px-3 py-2 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 hover:text-white disabled:opacity-40 md:min-h-9.5 md:px-2.5 md:py-1.5"
+            >
+              <QrCode className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Scan QR</span>
+            </button>
             <button
               type="submit"
               disabled={joiningRoom || !joinCodeInput.trim()}
@@ -8150,6 +8200,15 @@ export const App: React.FC = () => {
           </div>
         </div>
       </dialog>
+      {/* Camera QR Code Room Scanner Modal */}
+      <QrScannerModal
+        open={qrScannerModalOpen}
+        busy={joiningRoom}
+        onClose={() => closeNavModal('qr_scanner')}
+        onManualFallback={handleQrManualFallback}
+        onCodeScanned={handleQrCodeScanned}
+      />
+
       {/* One-to-One Encrypted Voice Call & In-Call Screen Sharing Overlay */}
       <CallOverlay
         callState={callState}
@@ -8179,6 +8238,9 @@ export const App: React.FC = () => {
           } else {
             void callControllerRef.current?.startScreenShare();
           }
+        }}
+        onToggleScreenAudioMute={() => {
+          callControllerRef.current?.toggleScreenAudioMute();
         }}
         onToggleRemoteScreenPause={() => {
           callControllerRef.current?.toggleRemoteScreenPause();

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, Link2, QrCode, X } from 'lucide-react';
+import { API_BASE_URL } from '../api';
 import { Room } from '../types';
 
 interface InviteModalProps {
@@ -19,8 +20,9 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  const inviteOrigin = API_BASE_URL || window.location.origin;
   const inviteUrl = room
-    ? `${window.location.origin}/?join=${encodeURIComponent(room.invite_code)}`
+    ? `${inviteOrigin}/?join=${encodeURIComponent(room.invite_code)}`
     : '';
 
   useEffect(() => {

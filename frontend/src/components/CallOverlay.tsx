@@ -12,8 +12,10 @@ import {
   PhoneIncoming,
   PhoneOff,
   Play,
+  RotateCw,
   Volume2,
   Volume1,
+  VolumeX,
   WifiOff,
 } from 'lucide-react';
 import { AvatarBadge } from '../avatars';
@@ -30,6 +32,7 @@ interface CallOverlayProps {
   onToggleMute: () => void;
   onToggleSpeaker: () => void;
   onToggleScreenShare: () => void;
+  onToggleScreenAudioMute?: () => void;
   onToggleRemoteScreenPause?: () => void;
   onToggleMinimize: (minimized: boolean) => void;
 }
@@ -51,17 +54,115 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onToggleMute,
   onToggleSpeaker,
   onToggleScreenShare,
+  onToggleScreenAudioMute,
   onToggleRemoteScreenPause,
   onToggleMinimize,
 }) => {
   const incomingDialogRef = useRef<HTMLDialogElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const remoteScreenStageRef = useRef<HTMLDivElement | null>(null);
+  const remoteScreenViewportRef = useRef<HTMLDivElement | null>(null);
   const remoteScreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const programmaticDetachRef = useRef(false);
   const wasPausedRef = useRef(false);
   const [hasFrozenSnapshot, setHasFrozenSnapshot] = useState(false);
   const [awaitingLiveResumeFrame, setAwaitingLiveResumeFrame] = useState(false);
+  const [remoteVideoSize, setRemoteVideoSize] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 0, height: 0 });
+  const [viewportInfo, setViewportInfo] = useState<{
+    width: number;
+    height: number;
+  }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1024,
+    height: typeof window !== 'undefined' ? window.innerHeight : 768,
+  }));
+  const [viewerRotated, setViewerRotated] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [stageBoxSize, setStageBoxSize] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 0, height: 0 });
+
+  // Track viewport orientation & size changes dynamically (phone tilt portrait <-> landscape)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncViewport = () => {
+      setViewportInfo({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+    };
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+    };
+  }, []);
+
+  // Track fullscreen state and release orientation lock on exit
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onFsChange = () => {
+      const fsActive = Boolean(document.fullscreenElement);
+      setIsFullscreen(fsActive);
+      if (!fsActive) {
+        try {
+          const orient = screen.orientation as ScreenOrientation & {
+            unlock?: () => void;
+          };
+          orient?.unlock?.();
+        } catch {
+          // ignore unsupported orientation unlock
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, []);
+
+  // Auto-reset manual rotation when screen share stops or device physically rotates to landscape
+  const isViewportLandscape = viewportInfo.width > viewportInfo.height;
+  const isCompactLandscape =
+    isViewportLandscape && viewportInfo.height <= 560 && callState.remoteScreenSharing;
+
+  useEffect(() => {
+    if (!callState.remoteScreenSharing) {
+      setViewerRotated(false);
+      setRemoteVideoSize({ width: 0, height: 0 });
+    }
+  }, [callState.remoteScreenSharing]);
+
+  useEffect(() => {
+    if (isViewportLandscape && viewerRotated) {
+      setViewerRotated(false);
+    }
+  }, [isViewportLandscape, viewerRotated]);
+
+  // Measure the video stage container when manually rotated 90deg so swapped dimensions fill cleanly
+  useEffect(() => {
+    const el = remoteScreenViewportRef.current;
+    if (!el || !callState.remoteScreenSharing) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageBoxSize({ width: rect.width, height: rect.height });
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [callState.remoteScreenSharing, viewerRotated, viewportInfo.width, viewportInfo.height]);
 
   // Attach remote audio stream whenever present (strictly independent of screen-share pause/resume)
   useEffect(() => {
@@ -135,6 +236,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
     if (videoEl.srcObject !== remoteScreenStream) {
       videoEl.srcObject = remoteScreenStream;
+    }
+    if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      const w = videoEl.videoWidth;
+      const h = videoEl.videoHeight;
+      setRemoteVideoSize((prev) =>
+        prev.width === w && prev.height === h ? prev : { width: w, height: h }
+      );
     }
     if (typeof videoEl.play === 'function') {
       Promise.resolve(videoEl.play()).catch(() => {});
@@ -236,12 +344,69 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           ? 'Reconnecting…'
           : formatDuration(callState.durationSeconds);
 
-  const handleFullscreenScreen = () => {
+  const remoteIsLandscape =
+    remoteVideoSize.width > 0 &&
+    remoteVideoSize.height > 0 &&
+    remoteVideoSize.width > remoteVideoSize.height;
+  const remoteOrientationLabel =
+    remoteVideoSize.width > 0 && remoteVideoSize.height > 0
+      ? remoteIsLandscape
+        ? 'Landscape'
+        : 'Portrait'
+      : null;
+
+  const handleSyncVideoDimensions = () => {
     const videoEl = remoteScreenVideoRef.current;
-    if (videoEl && typeof videoEl.requestFullscreen === 'function') {
-      videoEl.requestFullscreen().catch(() => {});
+    if (!videoEl) return;
+    const w = videoEl.videoWidth || 0;
+    const h = videoEl.videoHeight || 0;
+    if (w > 0 && h > 0) {
+      setRemoteVideoSize((prev) =>
+        prev.width === w && prev.height === h ? prev : { width: w, height: h }
+      );
     }
   };
+
+  const handleFullscreenScreen = () => {
+    const target = remoteScreenStageRef.current || remoteScreenVideoRef.current;
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+      return;
+    }
+    if (target && typeof target.requestFullscreen === 'function') {
+      target
+        .requestFullscreen()
+        .then(() => {
+          if (remoteIsLandscape) {
+            try {
+              const orient = screen.orientation as ScreenOrientation & {
+                lock?: (orientation: string) => Promise<void>;
+              };
+              orient?.lock?.('landscape').catch(() => {});
+            } catch {
+              // ignore unsupported orientation lock
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  // When manually rotated 90deg in portrait viewport, swap inner box width/height to container's height/width
+  const rotatedMediaStyle: React.CSSProperties | undefined =
+    viewerRotated && stageBoxSize.width > 0 && stageBoxSize.height > 0
+      ? {
+          width: `${stageBoxSize.height}px`,
+          height: `${stageBoxSize.width}px`,
+          maxWidth: 'none',
+          maxHeight: 'none',
+          transform: 'rotate(90deg)',
+        }
+      : viewerRotated
+        ? {
+            transform: 'rotate(90deg)',
+          }
+        : undefined;
 
   return (
     <>
@@ -390,10 +555,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         <section
           aria-label={`Voice call with ${peerName}`}
           data-testid="active-call-overlay"
-          className="fixed inset-0 z-50 flex flex-col justify-between bg-[#07070f]/98 px-4 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] pt-[calc(env(safe-area-inset-top,0px)+1rem)] text-zinc-100 backdrop-blur-xl"
+          data-orientation={isViewportLandscape ? 'landscape' : 'portrait'}
+          className={`fixed inset-0 z-50 flex h-[100dvh] w-[100dvw] flex-col justify-between bg-[#07070f]/98 text-zinc-100 backdrop-blur-xl ${
+            isCompactLandscape
+              ? 'px-2 pb-[calc(env(safe-area-inset-bottom,0px)+0.4rem)] pt-[calc(env(safe-area-inset-top,0px)+0.35rem)]'
+              : 'px-3 pb-[calc(env(safe-area-inset-bottom,0px)+1rem)] pt-[calc(env(safe-area-inset-top,0px)+0.75rem)] sm:px-4'
+          }`}
         >
           {/* Top Bar */}
-          <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-3">
+          <div
+            className={`mx-auto flex w-full items-center justify-between gap-3 ${
+              callState.remoteScreenSharing ? 'max-w-6xl' : 'max-w-2xl'
+            }`}
+          >
             <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
               <Lock className="h-3 w-3" aria-hidden="true" />
               <span>DTLS-SRTP Voice</span>
@@ -412,14 +586,22 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </div>
 
           {/* Center Stage: Remote Screen Share OR Voice Call Identity */}
-          <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col items-center justify-center gap-4 py-4">
+          <div
+            className={`mx-auto flex min-h-0 w-full flex-1 flex-col items-center justify-center ${
+              callState.remoteScreenSharing
+                ? isCompactLandscape
+                  ? 'max-w-none gap-1 py-1'
+                  : 'max-w-6xl gap-2.5 py-2'
+                : 'max-w-3xl gap-4 py-4'
+            }`}
+          >
             {/* Local Screen-Share Active Banner */}
             {callState.localScreenSharing && (
               <div
                 data-testid="local-screen-share-banner"
-                className="flex w-full max-w-md items-center justify-between gap-3 rounded-2xl border border-violet-400/35 bg-violet-500/15 px-3.5 py-2.5 text-xs text-violet-100"
+                className="flex w-full max-w-lg flex-wrap items-center justify-between gap-2 rounded-2xl border border-violet-400/35 bg-violet-500/15 px-3.5 py-2.5 text-xs text-violet-100"
               >
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
                   <MonitorUp
                     className="h-4 w-4 shrink-0 text-violet-300"
                     aria-hidden="true"
@@ -428,17 +610,50 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     You are sharing your screen ·{' '}
                     {callState.peerViewingPaused
                       ? `${peerName} paused viewing`
-                      : 'Voice active'}
+                      : callState.localScreenAudioAvailable
+                        ? callState.localScreenAudioMuted
+                          ? 'Screen audio muted'
+                          : 'Screen audio live'
+                        : 'Voice active'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={onToggleScreenShare}
-                  data-testid="stop-screen-share-banner-btn"
-                  className="shrink-0 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-violet-500"
-                >
-                  Stop
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {callState.localScreenAudioAvailable && onToggleScreenAudioMute && (
+                    <button
+                      type="button"
+                      onClick={onToggleScreenAudioMute}
+                      data-testid="toggle-screen-audio-btn"
+                      aria-pressed={callState.localScreenAudioMuted}
+                      aria-label={
+                        callState.localScreenAudioMuted
+                          ? 'Unmute shared screen audio'
+                          : 'Mute shared screen audio'
+                      }
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                        callState.localScreenAudioMuted
+                          ? 'bg-amber-500/25 text-amber-200 hover:bg-amber-500/35'
+                          : 'bg-white/[0.12] text-violet-100 hover:bg-white/[0.2]'
+                      }`}
+                    >
+                      {callState.localScreenAudioMuted ? (
+                        <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {callState.localScreenAudioMuted ? 'Audio Off' : 'Audio On'}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onToggleScreenShare}
+                    data-testid="stop-screen-share-banner-btn"
+                    className="shrink-0 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-violet-500"
+                  >
+                    Stop
+                  </button>
+                </div>
               </div>
             )}
 
@@ -458,15 +673,34 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             {/* Remote Screen Share Video Stage */}
             {callState.remoteScreenSharing ? (
               <div
+                ref={remoteScreenStageRef}
                 data-testid="remote-screen-share-stage"
-                className="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-white/10 bg-black/80"
+                data-video-orientation={
+                  remoteOrientationLabel ? remoteOrientationLabel.toLowerCase() : 'unknown'
+                }
+                data-viewer-rotated={viewerRotated ? 'true' : 'false'}
+                className="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-white/10 bg-black"
               >
-                <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#0e0e1a]/90 px-3 py-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-violet-200">
-                    <MonitorUp className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{peerName} is sharing their screen</span>
+                <div
+                  className={`flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0e0e1a]/90 text-xs ${
+                    isCompactLandscape ? 'px-2.5 py-1' : 'px-3 py-2'
+                  }`}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-violet-200">
+                    <MonitorUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">
+                      {peerName} is sharing their screen
+                    </span>
+                    {remoteOrientationLabel && (
+                      <span
+                        data-testid="remote-screen-orientation-pill"
+                        className="hidden rounded-full bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 sm:inline"
+                      >
+                        {remoteOrientationLabel}
+                      </span>
+                    )}
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <span
                       data-testid="call-status-label"
                       className="font-mono text-[11px] text-emerald-300"
@@ -501,23 +735,58 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                         </>
                       )}
                     </button>
+                    {!isViewportLandscape && (
+                      <button
+                        type="button"
+                        onClick={() => setViewerRotated((r) => !r)}
+                        data-testid="remote-screen-rotate-btn"
+                        aria-pressed={viewerRotated}
+                        aria-label={
+                          viewerRotated
+                            ? 'Reset shared screen orientation'
+                            : 'Rotate shared screen to landscape'
+                        }
+                        title={
+                          viewerRotated
+                            ? 'Reset orientation'
+                            : 'Rotate to landscape view'
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                          viewerRotated
+                            ? 'bg-violet-500/30 text-violet-100 hover:bg-violet-500/40'
+                            : 'bg-white/[0.07] text-zinc-200 hover:bg-white/[0.15]'
+                        }`}
+                      >
+                        <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleFullscreenScreen}
-                      aria-label="Fullscreen shared screen"
+                      data-testid="remote-screen-fullscreen-btn"
+                      aria-label={
+                        isFullscreen
+                          ? 'Exit fullscreen shared screen'
+                          : 'Fullscreen shared screen'
+                      }
                       className="rounded-lg bg-white/[0.07] p-1 text-zinc-200 hover:bg-white/[0.15]"
                     >
                       <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
-                <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
+                <div
+                  ref={remoteScreenViewportRef}
+                  className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden bg-black"
+                >
                   <video
                     ref={remoteScreenVideoRef}
                     autoPlay
                     playsInline
                     muted
                     data-testid="remote-screen-video"
+                    onLoadedMetadata={handleSyncVideoDimensions}
+                    onResize={handleSyncVideoDimensions}
                     onPause={() => {
                       // Intercept native/fullscreen video pause so Chromium never queues stale frames
                       if (
@@ -528,15 +797,27 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                         onToggleRemoteScreenPause?.();
                       }
                     }}
-                    className={`h-full max-h-[60vh] w-full flex-1 object-contain ${
-                      callState.remoteScreenPaused ? 'invisible' : ''
-                    }`}
+                    style={rotatedMediaStyle}
+                    className={`h-full w-full object-contain transition-transform duration-200 ${
+                      isFullscreen
+                        ? 'max-h-[92dvh]'
+                        : isCompactLandscape
+                          ? 'max-h-[76dvh]'
+                          : 'max-h-[74dvh]'
+                    } ${callState.remoteScreenPaused ? 'invisible' : ''}`}
                   />
                   <canvas
                     ref={freezeCanvasRef}
                     data-testid="remote-screen-freeze-canvas"
                     aria-hidden="true"
-                    className={`pointer-events-none absolute inset-0 m-auto h-full max-h-[60vh] w-full object-contain ${
+                    style={rotatedMediaStyle}
+                    className={`pointer-events-none absolute inset-0 m-auto h-full w-full object-contain ${
+                      isFullscreen
+                        ? 'max-h-[92dvh]'
+                        : isCompactLandscape
+                          ? 'max-h-[76dvh]'
+                          : 'max-h-[74dvh]'
+                    } ${
                       (callState.remoteScreenPaused || awaitingLiveResumeFrame) &&
                       hasFrozenSnapshot
                         ? 'block'
@@ -590,7 +871,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </div>
 
           {/* Bottom Controls (Mute, Speaker/Earpiece, Share Screen, End Call — NO Camera Button) */}
-          <div className="mx-auto flex w-full max-w-md items-center justify-around gap-2 rounded-3xl border border-white/[0.08] bg-[#111120]/90 px-3 py-3 shadow-xl">
+          <div
+            className={`mx-auto flex w-full max-w-md items-center justify-around gap-2 rounded-3xl border border-white/[0.08] bg-[#111120]/90 shadow-xl ${
+              isCompactLandscape ? 'px-2.5 py-1.5' : 'px-3 py-3'
+            }`}
+          >
             <button
               type="button"
               onClick={onToggleMute}

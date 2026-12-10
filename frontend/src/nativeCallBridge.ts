@@ -119,6 +119,8 @@ export async function stopNativeCallAudio(): Promise<void> {
 export interface ScreenCaptureSession {
   stream: MediaStream;
   videoTrack: MediaStreamTrack;
+  audioTrack?: MediaStreamTrack | null;
+  hasSystemAudio?: boolean;
   stop: () => Promise<void>;
   getStats?: () => ScreenCaptureStats;
   requestImmediateFrame?: () => void;
@@ -128,7 +130,10 @@ export interface ScreenCaptureSession {
  * Acquire a screen-only MediaStreamTrack (NEVER camera!).
  * - On Android Capacitor: uses native MediaProjection via HorizonCallPlugin +
  *   offscreen <canvas>.captureStream() to feed a standard WebRTC video track.
- * - On Web/Desktop browsers: uses navigator.mediaDevices.getDisplayMedia({ video, audio: false }).
+ *   (Android AudioPlaybackCapture is restricted by OS/DRM/app opt-outs and conflicts
+ *   with MODE_IN_COMMUNICATION AEC, so Android sharing transmits microphone voice + video.)
+ * - On Web/Desktop browsers: uses navigator.mediaDevices.getDisplayMedia({ video, audio })
+ *   so tab/system audio can be mixed cleanly into the active WebRTC audio stream when granted.
  */
 export async function startScreenCaptureSession(options: {
   onStoppedExternally?: (reason: string) => void;
@@ -137,19 +142,20 @@ export async function startScreenCaptureSession(options: {
     const canvas = document.createElement('canvas');
     canvas.width = 540;
     canvas.height = 960;
-    // Keep canvas attached in DOM (1x1 visually hidden) so Chromium WebView does not
-    // suspend canvas captureStream frame delivery while the app is backgrounded.
+    // Keep canvas inside viewport bounds at tiny near-invisible opacity so Android Chromium
+    // WebView never culls its compositor layer or suspends captureStream frame delivery.
+    // Avoid `desynchronized: true`, which can yield black captureStream frames on mobile GPUs.
     canvas.style.position = 'fixed';
-    canvas.style.left = '-9999px';
-    canvas.style.top = '-9999px';
-    canvas.style.width = '1px';
-    canvas.style.height = '1px';
-    canvas.style.opacity = '0';
+    canvas.style.left = '0';
+    canvas.style.top = '0';
+    canvas.style.width = '2px';
+    canvas.style.height = '2px';
+    canvas.style.opacity = '0.01';
+    canvas.style.zIndex = '-1';
     canvas.style.pointerEvents = 'none';
     canvas.setAttribute('aria-hidden', 'true');
     const ctx =
-      canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
-      canvas.getContext('2d');
+      canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
     if (!ctx || typeof canvas.captureStream !== 'function') {
       return {
         session: null,
@@ -176,6 +182,7 @@ export async function startScreenCaptureSession(options: {
     let skippedStatic = 0;
     let droppedFrames = 0;
     let lastDrawnSeq = 0;
+    let lastPushedAtMs = 0;
     let effectiveFps = 0;
     let fpsWindowStart = performance.now();
     let fpsWindowFrames = 0;
@@ -250,6 +257,7 @@ export async function startScreenCaptureSession(options: {
       if (videoTrackRef && typeof videoTrackRef.requestFrame === 'function') {
         try {
           videoTrackRef.requestFrame();
+          lastPushedAtMs = performance.now();
         } catch {
           // ignore
         }
@@ -450,6 +458,11 @@ export async function startScreenCaptureSession(options: {
             if (nativeStopped || trackStopped) return;
             if (res.status === 204) {
               skippedStatic += 1;
+              // Periodic keepalive push once real frames exist so late-negotiated WebRTC
+              // decoders immediately receive a keyframe even when the phone screen is static.
+              if (drawnFrames > 0 && performance.now() - lastPushedAtMs >= 900) {
+                pushCanvasFrame();
+              }
             } else if (res.status === 404 || res.status === 410) {
               // Capture stream closed natively
               return;
@@ -547,6 +560,8 @@ export async function startScreenCaptureSession(options: {
         session: {
           stream,
           videoTrack,
+          audioTrack: null,
+          hasSystemAudio: false,
           stop,
           getStats,
           requestImmediateFrame: pushCanvasFrame,
@@ -576,12 +591,55 @@ export async function startScreenCaptureSession(options: {
   }
 
   try {
-    const stream = await mediaDevices.getDisplayMedia({
-      video: {
-        frameRate: { ideal: 30, max: 30 },
-      },
-      audio: false,
-    });
+    let stream: MediaStream;
+    const isPermissionError = (e: unknown): boolean => {
+      const n = e instanceof Error ? e.name : '';
+      return (
+        n === 'NotAllowedError' ||
+        n === 'AbortError' ||
+        n === 'PermissionDeniedError'
+      );
+    };
+
+    try {
+      // Request tab/system audio alongside video with speech DSP disabled so media audio
+      // stays clean while microphone echoCancellation prevents acoustic echo.
+      stream = await mediaDevices.getDisplayMedia({
+        video: {
+          frameRate: { ideal: 30, max: 30 },
+        },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          suppressLocalAudioPlayback: false,
+        } as MediaTrackConstraints,
+      });
+    } catch (firstErr) {
+      if (isPermissionError(firstErr)) {
+        throw firstErr;
+      }
+      try {
+        stream = await mediaDevices.getDisplayMedia({
+          video: {
+            frameRate: { ideal: 30, max: 30 },
+          },
+          audio: true,
+        });
+      } catch (secondErr) {
+        if (isPermissionError(secondErr)) {
+          throw secondErr;
+        }
+        // Final fallback for browsers/OSes where display audio capture is unsupported
+        stream = await mediaDevices.getDisplayMedia({
+          video: {
+            frameRate: { ideal: 30, max: 30 },
+          },
+          audio: false,
+        });
+      }
+    }
+
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
       stream.getTracks().forEach((t) => t.stop());
@@ -590,10 +648,15 @@ export async function startScreenCaptureSession(options: {
         error: 'No screen video track was provided.',
       };
     }
+    const audioTrack = stream.getAudioTracks()[0] ?? null;
     try {
       if ('contentHint' in videoTrack) {
         (videoTrack as MediaStreamTrack & { contentHint?: string }).contentHint =
           'motion';
+      }
+      if (audioTrack && 'contentHint' in audioTrack) {
+        (audioTrack as MediaStreamTrack & { contentHint?: string }).contentHint =
+          'music';
       }
     } catch {
       // ignore
@@ -628,7 +691,16 @@ export async function startScreenCaptureSession(options: {
       transport: 'display_media',
     });
 
-    return { session: { stream, videoTrack, stop, getStats } };
+    return {
+      session: {
+        stream,
+        videoTrack,
+        audioTrack,
+        hasSystemAudio: Boolean(audioTrack && audioTrack.readyState === 'live'),
+        stop,
+        getStats,
+      },
+    };
   } catch (err) {
     const name = err instanceof Error ? err.name : '';
     const denied =
