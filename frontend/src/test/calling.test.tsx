@@ -1153,8 +1153,11 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
     const tuned = tuneSdpForVoicePriority(rawSdp);
     expect(tuned).toContain('a=fingerprint:sha-256 AA:BB');
     expect(tuned).toContain('useinbandfec=1');
+    expect(tuned).toContain('usedtx=0');
     expect(tuned).toContain('stereo=0');
-    expect(tuned).toContain('maxaveragebitrate=40000');
+    expect(tuned).toContain('maxaveragebitrate=64000');
+    expect(tuned).toContain('maxplaybackrate=48000');
+    expect(tuned).toContain('sprop-maxcapturerate=48000');
     expect(tuned).toContain('a=ptime:20');
 
     let latestState: ActiveCallUiState = createInitialCallState();
@@ -1197,8 +1200,9 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
     };
     expect(audioEnc.priority).toBe('high');
     expect(audioEnc.networkPriority).toBe('high');
-    expect(audioEnc.maxBitrate).toBe(48_000);
-    expect(audioReceiver.jitterBufferTarget).toBe(40);
+    expect(audioEnc.maxBitrate).toBe(64_000);
+    // Adaptive NetEQ jitter buffer must not be forcibly clamped to 40ms (prevents robotic mobile playout)
+    expect(audioReceiver.jitterBufferTarget).toBeNull();
 
     // 2. Peer Alice starts sharing -> Bob's CallOverlay disables Share, keeps End Call enabled,
     //    and Bob CANNOT start a second share or stop Alice's share!
@@ -1290,11 +1294,11 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
     const videoEnc = videoSender!.parameters.encodings[0] as RTCRtpEncodingParameters & {
       networkPriority?: string;
     };
-    expect(videoEnc.priority).toBe('low');
-    expect(videoEnc.networkPriority).toBe('low');
-    expect(videoEnc.maxBitrate).toBe(1_200_000);
+    expect(videoEnc.priority).toBe('medium');
+    expect(videoEnc.networkPriority).toBe('medium');
+    expect(videoEnc.maxBitrate).toBe(3_000_000);
     expect(videoEnc.maxFramerate).toBe(30);
-    expect(videoSender!.parameters.degradationPreference).toBe('maintain-framerate');
+    expect(videoSender!.parameters.degradationPreference).toBe('balanced');
 
     // 3. Simulate backend rejecting simultaneous share race: Bob tears down local share WITHOUT sending stop signal
     sentSignals.length = 0;
@@ -1413,15 +1417,15 @@ describe('HorizonChat 1-to-1 Voice Calling & In-Call Screen Sharing', () => {
     const res = await startScreenCaptureSession({});
     expect(res.session).not.toBeNull();
     expect(startNativeSpy).toHaveBeenCalledWith({
-      maxWidth: 540,
-      maxHeight: 960,
-      fps: 30,
-      quality: 60,
+      maxWidth: 1080,
+      maxHeight: 2400,
+      fps: 24,
+      quality: 84,
     });
     // Binary transport MUST NOT register legacy base64 screenFrame event listener
     expect(addListenerSpy).not.toHaveBeenCalledWith('screenFrame', expect.any(Function));
     expect((res.session!.videoTrack as MediaStreamTrack & { contentHint?: string }).contentHint).toBe(
-      'motion'
+      'detail'
     );
 
     await waitFor(() => {

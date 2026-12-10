@@ -2202,6 +2202,7 @@ export const App: React.FC = () => {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      void callControllerRef.current?.resyncNativeAudioRoute();
       if (
         !userWsRef.current ||
         userWsRef.current.readyState === WebSocket.CLOSED ||
